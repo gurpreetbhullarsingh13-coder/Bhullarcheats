@@ -10,7 +10,7 @@ import requests
 
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_KEY = os.getenv("API_KEY")
+API_KEY = os.getenv(ags_live_46ad13cc5d8c2ec70847c462a9ee0b2aeb2344e8)
 
 
 class Health(BaseHTTPRequestHandler):
