@@ -10,7 +10,7 @@ import requests
 
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_KEY = os.getenv(ags_live_46ad13cc5d8c2ec70847c462a9ee0b2aeb2344e8)
+API_KEY = os.getenv("API_KEY")
 
 
 class Health(BaseHTTPRequestHandler):
@@ -43,7 +43,7 @@ async def buttons(update: Update, context):
     if query.data == "products":
         try:
             r = requests.get(
-                "https://arnavreseller.shop/api/v1/products",,
+               "https://arnavreseller.shop/api/v1/products",
                 headers={"X-API-Key": API_KEY},
                 timeout=20
             )
