@@ -1,389 +1,422 @@
-
-import os
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from datetime import datetime
-
+import os, json, hmac, hashlib, threading, logging, uuid
+from decimal import Decimal, InvalidOperation
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
 import requests
+
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters
-)
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_KEY = os.getenv("API_KEY")
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("bhullarcheats")
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ARNAV_KEY = os.getenv("API_KEY", "")
+FAM_KEY = os.getenv("FAMGATEWAY_API_KEY", "")
+SB_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SB_KEY = os.getenv("SUPABASE_KEY", "")
 ADMIN_ID = 9130204509
-SUPPORT = "Contact Admin"
+BASE = "https://arnavreseller.shop/api/v1/reseller"
+FAM_BASE = "https://famgateway.in/api"
+PORT = int(os.getenv("PORT", "10000"))
+SUPPORT = os.getenv("SUPPORT_CONTACT", "Contact Admin")
 
-PRODUCTS = []
-PRICE_OVERRIDES = {}
-ORDERS = []
+# ---------- Supabase REST helpers ----------
+def sb_headers(prefer="return=representation"):
+    return {"apikey": SB_KEY, "Authorization": f"Bearer {SB_KEY}",
+            "Content-Type": "application/json", "Prefer": prefer}
 
+def sb_get(table, params):
+    r = requests.get(f"{SB_URL}/rest/v1/{table}", headers=sb_headers(), params=params, timeout=20)
+    r.raise_for_status()
+    return r.json()
 
-class Health(BaseHTTPRequestHandler):
+def sb_post(table, payload):
+    r = requests.post(f"{SB_URL}/rest/v1/{table}", headers=sb_headers(), json=payload, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+def sb_patch(table, params, payload):
+    r = requests.patch(f"{SB_URL}/rest/v1/{table}", headers=sb_headers(), params=params, json=payload, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+def sb_delete(table, params):
+    r = requests.delete(f"{SB_URL}/rest/v1/{table}", headers=sb_headers(), params=params, timeout=20)
+    r.raise_for_status()
+
+def ensure_customer(user):
+    rows = sb_get("customers", {"telegram_id": f"eq.{user.id}", "select": "*", "limit": "1"})
+    data = {"telegram_id": user.id, "name": user.first_name or "Customer", "username": user.username}
+    if rows:
+        sb_patch("customers", {"telegram_id": f"eq.{user.id}"}, data)
+        return rows[0]
+    return sb_post("customers", data)[0]
+
+def wallet(user_id):
+    rows = sb_get("customers", {"telegram_id": f"eq.{user_id}", "select": "wallet_balance", "limit": "1"})
+    return Decimal(str(rows[0]["wallet_balance"])) if rows else Decimal("0")
+
+def money(x):
+    return f"₹{Decimal(str(x)):.2f}".rstrip("0").rstrip(".")
+
+def is_admin(user):
+    return bool(user and user.id == ADMIN_ID)
+
+def kb(rows):
+    return InlineKeyboardMarkup(rows)
+
+def back_row(target="home"):
+    return [InlineKeyboardButton("⬅️ BACK", callback_data=target)]
+
+def edit_or_reply(q, text, markup=None):
+    try:
+        return q.edit_message_text(text, reply_markup=markup)
+    except Exception:
+        return q.message.reply_text(text, reply_markup=markup)
+
+def main_keyboard(user):
+    rows = [
+        [InlineKeyboardButton("🛒 PRODUCTS", callback_data="products")],
+        [InlineKeyboardButton("👤 MY ACCOUNT", callback_data="account"),
+         InlineKeyboardButton("📦 MY ORDERS", callback_data="orders")],
+        [InlineKeyboardButton("🔑 MY KEYS", callback_data="keys"),
+         InlineKeyboardButton("💳 ADD FUNDS", callback_data="funds")],
+        [InlineKeyboardButton("📞 SUPPORT", callback_data="support")]
+    ]
+    if is_admin(user):
+        rows.append([InlineKeyboardButton("⚙️ ADMIN PANEL", callback_data="admin")])
+    return kb(rows)
+
+# ---------- Arnav reseller ----------
+def arnav_get_products():
+    r = requests.get(f"{BASE}/products", headers={"X-API-Key": ARNAV_KEY}, timeout=25)
+    r.raise_for_status()
+    data = r.json()
+    items = data if isinstance(data, list) else data.get("products", data.get("data", []))
+    if not isinstance(items, list):
+        raise ValueError("Unexpected Arnav products response")
+    return items
+
+def get_catalog():
+    products = sb_get("products", {"select": "*", "active": "eq.true", "order": "id.asc"})
+    output = []
+    for p in products:
+        plans = sb_get("plans", {"select": "*", "product_id": f"eq.{p['id']}", "active": "eq.true", "order": "id.asc"})
+        p["plans"] = plans
+        output.append(p)
+    return output
+
+# ---------- Payment creation and webhook ----------
+def create_fam_order(amount, user):
+    payload = {"amount": float(amount), "customer_name": f"Telegram_{user.id}",
+               "webhook_url": f"https://{os.getenv('RENDER_EXTERNAL_HOSTNAME','bhullarcheats-1-9hat.onrender.com')}/famgateway-webhook"}
+    r = requests.post(f"{FAM_BASE}/create-order", headers={"X-Api-Key": FAM_KEY,
+                         "Content-Type": "application/json"}, json=payload, timeout=25)
+    r.raise_for_status()
+    data = r.json()
+    if data.get("status") != "success" or not isinstance(data.get("data"), dict):
+        raise ValueError("FamGateway did not return a successful order")
+    return data["data"]
+
+def verify_fam_order(order_id):
+    r = requests.get(f"{FAM_BASE}/verify-order.php",
+        headers={"X-Api-Key": FAM_KEY}, params={"order_id": order_id}, timeout=20)
+    r.raise_for_status()
+    return r.json()
+
+def handle_webhook(raw, signature):
+    expected = hmac.new(FAM_KEY.encode(), raw, hashlib.sha256).hexdigest()
+    if not signature or not hmac.compare_digest(expected, signature):
+        raise PermissionError("Invalid FamGateway signature")
+    event = json.loads(raw.decode("utf-8"))
+    if event.get("event") != "payment.success" and event.get("status") != "success":
+        return
+    order_id = str(event.get("order_id", ""))
+    if not order_id:
+        raise ValueError("Missing order_id")
+    # Independently verify the order with FamGateway before crediting wallet.
+    verified = verify_fam_order(order_id)
+    body = verified.get("data", verified)
+    status = str(body.get("payment_status") or body.get("status") or verified.get("payment_status") or "").lower()
+    utr = str(body.get("utr") or event.get("utr") or "")
+    amount = Decimal(str(body.get("amount") or body.get("payable_amount") or event.get("amount")))
+    if status not in ("success", "paid", "completed"):
+        raise ValueError("Gateway verification is not successful")
+    if not utr:
+        raise ValueError("Verified payment has no UTR")
+    rows = sb_get("payments", {"gateway_order_id": f"eq.{order_id}", "select": "*", "limit": "1"})
+    if not rows:
+        raise ValueError("Payment order not found in local database")
+    p = rows[0]
+    if Decimal(str(p["amount"])) != amount:
+        raise ValueError("Payment amount mismatch")
+    # Mark success, then call atomic 4-argument SQL RPC. A duplicate UTR is rejected by DB.
+    sb_patch("payments", {"gateway_order_id": f"eq.{order_id}", "credited": "eq.false"},
+             {"status": "success", "transaction_id": str(body.get("transaction_id") or event.get("transaction_id") or "")})
+    r = requests.post(f"{SB_URL}/rest/v1/rpc/credit_wallet",
+        headers=sb_headers("return=minimal"),
+        json={"p_order_id": order_id, "p_telegram_id": int(p["telegram_id"]),
+              "p_amount": float(amount), "p_utr": utr}, timeout=20)
+    r.raise_for_status()
+    log.info("FamGateway webhook processed for order %s", order_id)
+
+# ---------- HTTP server ----------
+class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
+        self.send_response(200); self.end_headers()
         self.wfile.write(b"Bhullarcheats is running")
+
+    def do_POST(self):
+        if self.path != "/famgateway-webhook":
+            self.send_response(404); self.end_headers(); return
+        try:
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            handle_webhook(raw, self.headers.get("X-FamGateway-Signature", ""))
+            self.send_response(200); self.end_headers(); self.wfile.write(b"OK")
+        except PermissionError:
+            self.send_response(401); self.end_headers(); self.wfile.write(b"Invalid signature")
+        except Exception:
+            log.exception("Webhook processing failed")
+            self.send_response(500); self.end_headers(); self.wfile.write(b"Processing failed")
 
     def log_message(self, *args):
         pass
 
-
-def money(value):
-    try:
-        return f"₹{float(value):g}"
-    except (ValueError, TypeError):
-        return str(value)
-
-
-def is_admin(user):
-    return user.id == ADMIN_ID
-
-
-def main_menu(user):
-    rows = [
-        [InlineKeyboardButton("🛒  PRODUCTS", callback_data="products")],
-        [InlineKeyboardButton("👤  MY ACCOUNT", callback_data="account"),
-         InlineKeyboardButton("📦  MY ORDERS", callback_data="orders")],
-        [InlineKeyboardButton("🔑  MY KEYS", callback_data="keys"),
-         InlineKeyboardButton("💳  ADD FUNDS", callback_data="funds")],
-        [InlineKeyboardButton("📞  SUPPORT", callback_data="support")]
-    ]
-    if is_admin(user):
-        rows.append([InlineKeyboardButton("⚙️  ADMIN PANEL", callback_data="admin")])
-    return InlineKeyboardMarkup(rows)
-
-
+# ---------- Telegram handlers ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    name = user.first_name or "Customer"
-    await update.message.reply_text(
-        f"✨ WELCOME TO BHULLARCHEATS ✨\n\n"
-        f"Hello, {name}!\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "🔥 Premium Digital Store\n"
-        "⚡ Fast Service | Secure Orders\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "Choose an option below:",
-        reply_markup=main_menu(user)
-    )
-
-
-def load_products():
-    global PRODUCTS
     try:
-        response = requests.get(
-            "https://arnavreseller.shop/api/v1/reseller/products",
-            headers={"X-API-Key": API_KEY},
-            timeout=20
-        )
-        response.raise_for_status()
-        data = response.json()
-        items = data if isinstance(data, list) else data.get(
-            "products", data.get("data", [])
-        )
-        if isinstance(items, list):
-            PRODUCTS = [p for p in items if isinstance(p, dict)]
-    except Exception as error:
-        print("Product API error:", str(error))
+        ensure_customer(update.effective_user)
+        await update.message.reply_text("✨ BHULLARCHEATS ✨\n━━━━━━━━━━━━━━\nPremium Digital Store\nChoose an option:", reply_markup=main_keyboard(update.effective_user))
+    except Exception:
+        log.exception("Start/customer DB failed")
+        await update.message.reply_text("⚠️ Store database connect nahi ho pa raha. Admin se contact karo.")
 
+async def show_products(q):
+    try:
+        catalog = get_catalog()
+        if not catalog:
+            # API discovery only; admin must import products into persistent catalog.
+            remote = arnav_get_products()
+            lines = ["🛒 ARNV PRODUCTS FOUND", "Admin panel se import/price set karna baaki hai."]
+            lines += [f"• {p.get('product_name', p.get('name','Product'))}" for p in remote[:20]]
+            await edit_or_reply(q, "\n".join(lines), kb([[InlineKeyboardButton("⬅️ BACK", callback_data="home")]]))
+            return
+        rows = [[InlineKeyboardButton(f"📦 {p['name'][:48]}", callback_data=f"prod:{p['id']}")] for p in catalog]
+        rows.append(back_row())
+        await edit_or_reply(q, "🛒 BHULLARCHEATS STORE\nSelect a product:", kb(rows))
+    except Exception:
+        log.exception("Product list failed")
+        await edit_or_reply(q, "❌ Products load nahi hue. Admin Arnav API aur Supabase check kare.", kb([back_row()]))
 
-def product_title(product):
-    return product.get("product_name", product.get("name", "Product"))
-
-
-def product_plans(product, product_index):
-    plans = product.get("durations", product.get("plans", []))
-    result = []
-    for i, plan in enumerate(plans if isinstance(plans, list) else []):
-        if not isinstance(plan, dict):
-            continue
-        price = PRICE_OVERRIDES.get(
-            f"{product_index}:{i}",
-            plan.get("reseller_price", plan.get("price", 0))
-        )
-        label = plan.get("plan", plan.get("duration", f"Plan {i+1}"))
-        result.append((i, label, price))
-    return result
-
-
-async def show_products(query):
-    load_products()
-    if not PRODUCTS:
-        await query.message.reply_text(
-            "❌ Products load nahi hue.\nThodi der baad try karo."
-        )
+async def show_product(q, pid):
+    p = sb_get("products", {"id": f"eq.{pid}", "active": "eq.true", "select": "*", "limit": "1"})
+    if not p:
+        await edit_or_reply(q, "Product nahi mila.", kb([back_row("products")]))
         return
+    plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*", "order": "id.asc"})
+    rows = [[InlineKeyboardButton(f"🛍️ {x['plan_name']} — {money(x['selling_price'])}", callback_data=f"buy:{pid}:{x['id']}")] for x in plans]
+    rows.append(back_row("products"))
+    await edit_or_reply(q, f"💎 {p['name']}\n━━━━━━━━━━━━━━\n{p.get('description') or 'Premium digital product'}\n\n💰 AVAILABLE PLANS", kb(rows))
 
-    keyboard = []
-    for i, product in enumerate(PRODUCTS):
-        keyboard.append([
-            InlineKeyboardButton(
-                f"📦 {product_title(product)[:45]}",
-                callback_data=f"product:{i}"
-            )
-        ])
-    keyboard.append([InlineKeyboardButton("⬅️ BACK", callback_data="home")])
-    await query.message.reply_text(
-        "🛒 BHULLARCHEATS STORE\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "Select a panel to view full details:",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
+async def account(q, user):
+    ensure_customer(user)
+    bal = wallet(user.id)
+    orders = sb_get("orders", {"telegram_id": f"eq.{user.id}", "select": "id,status,amount", "limit": "200"})
+    spent = sum((Decimal(str(o["amount"])) for o in orders if o.get("status") == "success"), Decimal("0"))
+    await edit_or_reply(q, f"👤 MY ACCOUNT\nName: {user.first_name or '-'}\nUsername: @{user.username or 'Not set'}\nTelegram ID: {user.id}\nWallet: {money(bal)}\nTotal orders: {len(orders)}\nTotal spent: {money(spent)}", kb([back_row()]))
 
+async def show_orders(q, user):
+    rows = sb_get("orders", {"telegram_id": f"eq.{user.id}", "select": "id,amount,status,created_at", "order": "id.desc", "limit": "10"})
+    text = "📦 MY ORDERS\n\n" + ("\n".join(f"#{x['id']} | {money(x['amount'])} | {x['status']}" for x in rows) if rows else "Abhi koi order nahi.")
+    await edit_or_reply(q, text, kb([back_row()]))
 
-async def show_product(query, index):
-    if index >= len(PRODUCTS):
-        await query.message.reply_text("Product nahi mila. Dobara Products kholo.")
+async def show_keys(q, user):
+    rows = sb_get("orders", {"telegram_id": f"eq.{user.id}", "status": "eq.success", "select": "id,license_key,created_at", "order": "id.desc", "limit": "20"})
+    text = "🔑 MY KEYS\n\n" + ("\n\n".join(f"Order #{x['id']}\n`{x['license_key'] or 'Key unavailable'}`" for x in rows) if rows else "Abhi koi key nahi.")
+    await edit_or_reply(q, text, kb([back_row()]))
+
+async def funds(q):
+    rows = [[InlineKeyboardButton(f"₹{v}", callback_data=f"fundamt:{v}") for v in (50,100)],
+            [InlineKeyboardButton(f"₹{v}", callback_data=f"fundamt:{v}") for v in (200,500)],
+            [InlineKeyboardButton(f"₹{v}", callback_data=f"fundamt:{v}") for v in (1000,2000)],
+            [InlineKeyboardButton("✍️ Custom ₹50–₹10,000", callback_data="fundcustom")], back_row()]
+    await edit_or_reply(q, "💳 ADD FUNDS\nChoose amount (₹50–₹10,000):", kb(rows))
+
+async def make_payment(q, user, amount):
+    if amount < 50 or amount > 10000:
+        await edit_or_reply(q, "Amount ₹50 se ₹10,000 ke beech hona chahiye.", kb([back_row("funds")]))
         return
+    order = create_fam_order(amount, user)
+    order_id = order["order_id"]
+    payable = order.get("payable_amount", order.get("amount", amount))
+    sb_post("payments", {"telegram_id": user.id, "gateway_order_id": order_id,
+                         "amount": float(amount), "status": "pending", "credited": False})
+    rows = []
+    if order.get("qr_url"):
+        rows.append([InlineKeyboardButton("📷 OPEN QR", url=order["qr_url"])])
+    if order.get("checkout_url"):
+        rows.append([InlineKeyboardButton("💳 PAY NOW", url=order["checkout_url"])])
+    rows.append(back_row("funds"))
+    await edit_or_reply(q, f"💳 PAYMENT CREATED\nOrder: {order_id}\nAmount: {money(payable)}\n\nPay within 5 minutes. Wallet automatic credit sirf gateway verification ke baad hoga.", kb(rows))
 
-    product = PRODUCTS[index]
-    plans = product_plans(product, index)
-    description = product.get("description", "Premium digital product")
-
-    text = (
-        f"💎 {product_title(product)}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"📝 {description}\n"
-        f"🆔 Product ID: {product.get('pid', 'N/A')}\n\n"
-        "💰 AVAILABLE PLANS\n"
-    )
-
-    keyboard = []
-    for plan_index, label, price in plans:
-        text += f"\n• {label} — {money(price)}"
-        keyboard.append([
-            InlineKeyboardButton(
-                f"🛍️ {label} | {money(price)}",
-                callback_data=f"buy:{index}:{plan_index}"
-            )
-        ])
-
-    if not plans:
-        text += "\nPlans abhi available nahi hain."
-
-    keyboard.append([InlineKeyboardButton("⬅️ PRODUCTS", callback_data="products")])
-    await query.message.reply_text(
-        text, reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
-
-async def admin_panel(query):
-    keyboard = [
-        [InlineKeyboardButton("➕ Add Product", callback_data="add_product")],
-        [InlineKeyboardButton("✏️ Edit Product Price", callback_data="edit_product")],
-        [InlineKeyboardButton("🗑️ Delete Product", callback_data="delete_product")],
-        [InlineKeyboardButton("📋 View Products", callback_data="products")],
-        [InlineKeyboardButton("⬅️ MAIN MENU", callback_data="home")]
+async def admin_panel(q):
+    rows = [
+        [InlineKeyboardButton("📥 Import Arnav Products", callback_data="admin_import")],
+        [InlineKeyboardButton("➕ Add Manual Product", callback_data="admin_add")],
+        [InlineKeyboardButton("✏️ Edit Selling Price", callback_data="admin_edit")],
+        [InlineKeyboardButton("🗑️ Delete Product", callback_data="admin_delete")],
+        [InlineKeyboardButton("👥 Customers", callback_data="admin_customers")],
+        [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
+        [InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
+        back_row()
     ]
-    await query.message.reply_text(
-        "⚙️ BHULLARCHEATS ADMIN PANEL\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "Manage your store using buttons.",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-
+    await edit_or_reply(q, "⚙️ ADMIN PANEL\nManage store:", kb(rows))
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    data = query.data
-    user = query.from_user
-
-    if data == "home":
-        await query.message.reply_text(
-            "🔥 BHULLARCHEATS MENU",
-            reply_markup=main_menu(user)
-        )
-
-    elif data == "products":
-        await show_products(query)
-
-    elif data.startswith("product:"):
-        await show_product(query, int(data.split(":")[1]))
-
-    elif data == "account":
-        await query.message.reply_text(
-            "👤 MY ACCOUNT\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"Name: {user.first_name or 'N/A'}\n"
-            f"Username: @{user.username if user.username else 'Not set'}\n"
-            f"Telegram ID: {user.id}\n"
-            f"Joined: {datetime.now().strftime('%d-%m-%Y')}\n\n"
-            "Wallet balance: ₹0 (wallet setup pending)\n"
-            "Total orders: 0\n"
-            "Total keys: 0\n"
-            "Total spent: ₹0",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("⬅️ BACK", callback_data="home")]
-            ])
-        )
-
-    elif data == "orders":
-        await query.message.reply_text("📦 Your orders will appear here.")
-
-    elif data == "keys":
-        await query.message.reply_text("🔑 Your purchased keys will appear here.")
-
-    elif data == "funds":
-        await query.message.reply_text(
-            "💳 ADD FUNDS\n\nWallet payment setup is coming soon.\n"
-            "Please contact admin for now."
-        )
-
-    elif data == "support":
-        await query.message.reply_text(f"📞 Support: {SUPPORT}")
-
-    elif data == "admin":
-        if not is_admin(user):
-            return
-        await admin_panel(query)
-
-    elif data == "add_product":
-        if not is_admin(user):
-            return
-        context.user_data["admin_action"] = "add_product"
-        await query.message.reply_text(
-            "➕ Send product in this format:\n\n"
-            "Product Name | Plan Name | Price\n\n"
-            "Example:\n"
-            "Test Panel | 1 Day | 100"
-        )
-
-    elif data in ("edit_product", "delete_product"):
-        if not is_admin(user):
-            return
-        if not PRODUCTS:
-            load_products()
-        keyboard = [
-            [InlineKeyboardButton(
-                product_title(p)[:40],
-                callback_data=f"{'edit' if data == 'edit_product' else 'delete'}:{i}"
-            )]
-            for i, p in enumerate(PRODUCTS)
-        ]
-        keyboard.append([InlineKeyboardButton("⬅️ BACK", callback_data="admin")])
-        await query.message.reply_text(
-            "Select a product:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
-
-    elif data.startswith("edit:"):
-        if not is_admin(user):
-            return
-        index = int(data.split(":")[1])
-        plans = product_plans(PRODUCTS[index], index)
-        keyboard = [
-            [InlineKeyboardButton(
-                f"{label} — {money(price)}",
-                callback_data=f"price:{index}:{plan_index}"
-            )]
-            for plan_index, label, price in plans
-        ]
-        keyboard.append([InlineKeyboardButton("⬅️ BACK", callback_data="admin")])
-        await query.message.reply_text(
-            "Select the plan whose price you want to change:",
-            reply_markup=InlineKeyboardMarkup(keyboard)
-        )
-
-    elif data.startswith("price:"):
-        if not is_admin(user):
-            return
-        _, p_index, plan_index = data.split(":")
-        context.user_data["admin_action"] = f"price:{p_index}:{plan_index}"
-        await query.message.reply_text("Send the new price in rupees (numbers only):")
-
-    elif data.startswith("delete:"):
-        if not is_admin(user):
-            return
-        index = int(data.split(":")[1])
-        if 0 <= index < len(PRODUCTS):
-            removed = PRODUCTS.pop(index)
-            await query.message.reply_text(
-                f"🗑️ Removed from this bot's current session: {product_title(removed)}"
-            )
-        await admin_panel(query)
-
-    elif data.startswith("buy:"):
-        await query.message.reply_text(
-            "🛍️ BUY KEY\n\n"
-            "Wallet and verified key-purchase connection are not active yet.\n"
-            "No payment or reseller balance will be charged."
-        )
-
+    q = update.callback_query
+    await q.answer()
+    d, user = q.data, q.from_user
+    try:
+        if d == "home":
+            await edit_or_reply(q, "🔥 BHULLARCHEATS MENU", main_keyboard(user))
+        elif d == "products": await show_products(q)
+        elif d.startswith("prod:"): await show_product(q, int(d.split(":")[1]))
+        elif d == "account": await account(q, user)
+        elif d == "orders": await show_orders(q, user)
+        elif d == "keys": await show_keys(q, user)
+        elif d == "funds": await funds(q)
+        elif d == "support": await edit_or_reply(q, f"📞 Support: {SUPPORT}", kb([back_row()]))
+        elif d == "admin":
+            if is_admin(user): await admin_panel(q)
+        elif d.startswith("fundamt:"):
+            await make_payment(q, user, Decimal(d.split(":")[1]))
+        elif d == "fundcustom":
+            context.user_data["action"] = "fundcustom"
+            await edit_or_reply(q, "₹50 se ₹10,000 tak amount bhejo:", kb([back_row("funds")]))
+        elif d == "admin_import":
+            if not is_admin(user): return
+            remote = arnav_get_products()
+            added = 0
+            for p in remote:
+                pid = int(p.get("pid") or p.get("id") or 0)
+                name = p.get("product_name") or p.get("name") or "Product"
+                existing = sb_get("products", {"arnav_pid": f"eq.{pid}", "select": "id", "limit": "1"}) if pid else []
+                if not existing:
+                    newp = sb_post("products", {"arnav_pid": pid or None, "name": name,
+                                                "description": p.get("description", ""), "active": True})[0]
+                    for pl in p.get("durations", p.get("plans", [])):
+                        if isinstance(pl, dict):
+                            label = pl.get("plan") or pl.get("duration") or "Plan"
+                            price = pl.get("reseller_price", pl.get("price", 0))
+                            sb_post("plans", {"product_id": newp["id"], "plan_name": label,
+                                              "selling_price": float(price), "active": True})
+                    added += 1
+            await edit_or_reply(q, f"✅ Import complete. New products: {added}\nPrices imported from reseller as starting prices. Edit selling prices before launch.", kb([back_row("admin")]))
+        elif d == "admin_add":
+            if not is_admin(user): return
+            context.user_data["action"] = "admin_add"
+            await edit_or_reply(q, "Format bhejo:\nProduct Name | Plan Name | Selling Price | Arnav PID (optional)", kb([back_row("admin")]))
+        elif d in ("admin_edit", "admin_delete"):
+            if not is_admin(user): return
+            products = get_catalog()
+            rows = [[InlineKeyboardButton(p["name"][:40], callback_data=f"{'aedit' if d=='admin_edit' else 'adel'}:{p['id']}")] for p in products]
+            rows.append(back_row("admin"))
+            await edit_or_reply(q, "Product select karo:", kb(rows))
+        elif d.startswith("aedit:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*"})
+            rows = [[InlineKeyboardButton(f"{x['plan_name']} — {money(x['selling_price'])}", callback_data=f"setprice:{x['id']}")] for x in plans]
+            rows.append(back_row("admin"))
+            await edit_or_reply(q, "Plan select karo:", kb(rows))
+        elif d.startswith("setprice:"):
+            if not is_admin(user): return
+            context.user_data["action"] = f"setprice:{int(d.split(':')[1])}"
+            await edit_or_reply(q, "Naya selling price bhejo (numbers only):", kb([back_row("admin")]))
+        elif d.startswith("adel:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            sb_patch("products", {"id": f"eq.{pid}"}, {"active": False})
+            await edit_or_reply(q, "✅ Product hidden from store.", kb([back_row("admin")]))
+        elif d == "admin_customers":
+            if not is_admin(user): return
+            rows = sb_get("customers", {"select": "telegram_id,name,wallet_balance", "order": "created_at.desc", "limit": "20"})
+            await edit_or_reply(q, "👥 CUSTOMERS\n" + ("\n".join(f"{x['name']} | {x['telegram_id']} | {money(x['wallet_balance'])}" for x in rows) if rows else "No customers"), kb([back_row("admin")]))
+        elif d == "admin_payments":
+            if not is_admin(user): return
+            rows = sb_get("payments", {"select": "gateway_order_id,telegram_id,amount,status,credited", "order": "id.desc", "limit": "20"})
+            await edit_or_reply(q, "💳 PAYMENTS\n" + ("\n".join(f"{x['gateway_order_id']} | {x['telegram_id']} | {money(x['amount'])} | {x['status']} | credited={x['credited']}" for x in rows) if rows else "No payments"), kb([back_row("admin")]))
+        elif d == "admin_orders":
+            if not is_admin(user): return
+            rows = sb_get("orders", {"select": "id,telegram_id,amount,status", "order": "id.desc", "limit": "20"})
+            await edit_or_reply(q, "📦 ORDERS\n" + ("\n".join(f"#{x['id']} | {x['telegram_id']} | {money(x['amount'])} | {x['status']}" for x in rows) if rows else "No orders"), kb([back_row("admin")]))
+        elif d.startswith("buy:"):
+            await edit_or_reply(q, "Purchase flow abhi disabled hai jab tak Arnav key-generation endpoint ka exact schema verify na ho. Customer wallet se paisa charge nahi hoga.", kb([back_row("products")]))
+    except Exception:
+        log.exception("Callback failed: %s", d)
+        await edit_or_reply(q, "❌ Error aaya. Render Logs check karo; koi payment/key charge nahi ki gayi.", kb([back_row()]))
 
 async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    action = context.user_data.get("admin_action")
-    if not action:
-        return
-
-    if not is_admin(update.effective_user):
-        context.user_data.pop("admin_action", None)
-        return
-
-    message = update.message.text.strip()
-
-    if action == "add_product":
-        parts = [x.strip() for x in message.split("|")]
-        if len(parts) != 3:
-            await update.message.reply_text(
-                "Format galat hai. Example: Test Panel | 1 Day | 100"
-            )
-            return
-        name, plan, price = parts
+    action = context.user_data.get("action")
+    if not action: return
+    user = update.effective_user
+    if action == "fundcustom":
         try:
-            amount = float(price)
-            if amount <= 0:
-                raise ValueError()
-        except ValueError:
-            await update.message.reply_text("Valid price bhejo.")
-            return
-
-        PRODUCTS.append({
-            "product_name": name,
-            "description": "Added by admin",
-            "durations": [{
-                "plan": plan,
-                "reseller_price": amount
-            }]
-        })
-        context.user_data.pop("admin_action", None)
-        await update.message.reply_text(
-            f"✅ Product added for this session:\n{name}\n{plan}: {money(amount)}"
-        )
-
-    elif action.startswith("price:"):
-        _, p_index, plan_index = action.split(":")
-        try:
-            amount = float(message)
-            if amount <= 0:
-                raise ValueError()
-            PRICE_OVERRIDES[f"{p_index}:{plan_index}"] = amount
-        except ValueError:
-            await update.message.reply_text("Valid amount bhejo, jaise 150")
-            return
-        context.user_data.pop("admin_action", None)
-        await update.message.reply_text(f"✅ New price set: {money(amount)}")
-
+            amount = Decimal(update.message.text.strip())
+            if amount != amount.quantize(Decimal("0.01")) or amount < 50 or amount > 10000: raise ValueError()
+            await update.message.reply_text("Payment order create kar raha hoon…")
+            order = create_fam_order(amount, user)
+            oid = order["order_id"]
+            sb_post("payments", {"telegram_id": user.id, "gateway_order_id": oid, "amount": float(amount), "status": "pending", "credited": False})
+            buttons = []
+            if order.get("qr_url"): buttons.append([InlineKeyboardButton("📷 OPEN QR", url=order["qr_url"])])
+            if order.get("checkout_url"): buttons.append([InlineKeyboardButton("💳 PAY NOW", url=order["checkout_url"])])
+            await update.message.reply_text(f"Order: {oid}\nAmount: {money(order.get('payable_amount', amount))}\nPay within 5 minutes.", reply_markup=kb(buttons))
+            context.user_data.pop("action", None)
+        except Exception:
+            await update.message.reply_text("Valid amount ₹50–₹10,000 bhejo. Order create nahi hua.")
+        return
+    if not is_admin(user):
+        context.user_data.pop("action", None); return
+    msg = update.message.text.strip()
+    try:
+        if action == "admin_add":
+            parts = [x.strip() for x in msg.split("|")]
+            if len(parts) not in (3,4): raise ValueError()
+            name, plan, price = parts[:3]
+            pid = int(parts[3]) if len(parts)==4 and parts[3] else None
+            amount = Decimal(price)
+            if amount <= 0: raise ValueError()
+            p = sb_post("products", {"name": name, "arnav_pid": pid, "description": "", "active": True})[0]
+            sb_post("plans", {"product_id": p["id"], "plan_name": plan, "selling_price": float(amount), "active": True})
+            await update.message.reply_text(f"✅ Added {name} — {plan} {money(amount)}")
+        elif action.startswith("setprice:"):
+            plan_id = int(action.split(":")[1])
+            amount = Decimal(msg)
+            if amount <= 0: raise ValueError()
+            sb_patch("plans", {"id": f"eq.{plan_id}"}, {"selling_price": float(amount)})
+            await update.message.reply_text(f"✅ Selling price updated: {money(amount)}")
+        else:
+            await update.message.reply_text("Unknown admin action.")
+    except Exception:
+        log.exception("Admin text action failed")
+        await update.message.reply_text("❌ Format/DB error. Koi change confirm nahi hua.")
+    finally:
+        context.user_data.pop("action", None)
 
 def main():
-    if not BOT_TOKEN or not API_KEY:
-        raise ValueError("Missing BOT_TOKEN or API_KEY in Render environment")
-
-    port = int(os.environ.get("PORT", "10000"))
-    server = HTTPServer(("0.0.0.0", port), Health)
+    missing = [k for k,v in {"BOT_TOKEN":BOT_TOKEN, "API_KEY":ARNAV_KEY, "FAMGATEWAY_API_KEY":FAM_KEY,
+                             "SUPABASE_URL":SB_URL, "SUPABASE_KEY":SB_KEY}.items() if not v]
+    if missing: raise RuntimeError("Missing Render environment variables: " + ", ".join(missing))
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_messages))
-
-    print("Bhullarcheats started!")
+    log.info("Bhullarcheats started; webhook path /famgateway-webhook")
     app.run_polling()
 
-
 if __name__ == "__main__":
-    main
+    main()
