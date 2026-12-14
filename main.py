@@ -113,17 +113,156 @@ def home_keyboard(user):
 
 # ---------- Reseller catalogue ----------
 def fetch_arnav_products():
+    """Fetch the reseller catalogue from the exact endpoint supplied by the user."""
     if not ARNAV_KEY:
-        raise RuntimeError("Render environment variable API_KEY missing")
-    r = requests.get(ARNAV_URL, headers={"X-API-Key": ARNAV_KEY}, timeout=25)
-    r.raise_for_status()
-    body = r.json()
-    items = body if isinstance(body, list) else body.get("products", body.get("data", []))
-    if isinstance(items, dict):
-        items = items.get("products", items.get("data", []))
+        raise RuntimeError("Render Environment me API_KEY missing hai.")
+
+    response = requests.get(
+        ARNAV_URL,  # IMPORTANT: endpoint is /api/v1/reseller, not /products
+        headers={
+            "X-API-Key": ARNAV_KEY,
+            "Accept": "application/json",
+            "User-Agent": "Bhullarcheats/1.0",
+        },
+        timeout=30,
+    )
+    if response.status_code >= 400:
+        detail = response.text[:350].replace("\\n", " ")
+        raise RuntimeError(f"Arnav API HTTP {response.status_code}: {detail}")
+
+    try:
+        body = response.json()
+    except ValueError:
+        raise RuntimeError("Arnav API ne JSON response nahi diya.") from None
+
+    # API responses can wrap the list at different levels.
+    items = body
+    for _ in range(4):
+        if isinstance(items, list):
+            break
+        if not isinstance(items, dict):
+            break
+        if isinstance(items.get("products"), list):
+            items = items["products"]
+            break
+        nested = items.get("data")
+        if nested is not None:
+            items = nested
+            continue
+        if isinstance(items.get("items"), list):
+            items = items["items"]
+            break
+        break
+
     if not isinstance(items, list):
-        raise ValueError("Arnav API response format unexpected")
-    return items
+        keys = ", ".join(list(body.keys())[:12]) if isinstance(body, dict) else type(body).__name__
+        raise RuntimeError(f"Arnav response me products list nahi mili. Response fields: {keys}")
+
+    return [item for item in items if isinstance(item, dict)]
+
+
+def normalize_arnav_product(item):
+    """Convert Arnav's pid/product_name/durations response to our store format."""
+    pid = str(item.get("pid") or item.get("id") or item.get("product_id") or "").strip()
+    name = str(item.get("product_name") or item.get("name") or item.get("title") or "").strip()
+    if not name:
+        name = f"Product {pid}" if pid else "Arnav Product"
+
+    raw_plans = (
+        item.get("durations") or item.get("plans") or
+        item.get("variants") or item.get("prices") or []
+    )
+    if isinstance(raw_plans, dict):
+        raw_plans = list(raw_plans.values())
+    plans = []
+    if isinstance(raw_plans, list):
+        for plan in raw_plans:
+            if isinstance(plan, dict):
+                label = (
+                    plan.get("duration") or plan.get("plan") or
+                    plan.get("name") or plan.get("title") or
+                    plan.get("validity") or "Plan"
+                )
+                price = (
+                    plan.get("reseller_price") or plan.get("price") or
+                    plan.get("selling_price") or plan.get("base_price")
+                )
+            else:
+                continue
+            try:
+                amount = Decimal(str(price))
+                if amount > 0:
+                    plans.append({"name": str(label), "price": str(amount)})
+            except (InvalidOperation, TypeError):
+                continue
+
+    # Some reseller responses expose a single product-level price.
+    if not plans:
+        for key in ("reseller_price", "price", "selling_price", "base_price"):
+            try:
+                amount = Decimal(str(item.get(key)))
+                if amount > 0:
+                    plans.append({"name": "Default", "price": str(amount)})
+                    break
+            except (InvalidOperation, TypeError):
+                pass
+
+    return {
+        "arnav_pid": pid,
+        "name": name,
+        "description": str(item.get("description") or item.get("category") or ""),
+        "plans": plans,
+    }
+
+
+def import_arnav_into_store():
+    remote = fetch_arnav_products()
+    imported = 0
+    updated = 0
+    skipped = 0
+
+    def work(data):
+        nonlocal imported, updated, skipped
+        for raw in remote:
+            normalized = normalize_arnav_product(raw)
+            pid = normalized["arnav_pid"]
+            if not pid:
+                skipped += 1
+                continue
+
+            existing = next(
+                (p for p in data["products"] if str(p.get("arnav_pid", "")) == pid),
+                None
+            )
+            if existing:
+                existing["name"] = normalized["name"]
+                existing["description"] = normalized["description"]
+                # Keep admin-edited prices for matching plan names.
+                old_prices = {
+                    str(pl.get("name", "")).casefold(): pl.get("price")
+                    for pl in existing.get("plans", [])
+                }
+                refreshed = []
+                for plan in normalized["plans"]:
+                    old_price = old_prices.get(plan["name"].casefold())
+                    refreshed.append({
+                        "name": plan["name"],
+                        "price": str(old_price if old_price is not None else plan["price"])
+                    })
+                if refreshed:
+                    existing["plans"] = refreshed
+                existing["active"] = True
+                updated += 1
+            else:
+                data["products"].append({
+                    "id": uuid.uuid4().hex[:8],
+                    **normalized,
+                    "active": True,
+                })
+                imported += 1
+
+    update_store(work)
+    return len(remote), imported, updated, skipped
 
 def catalog():
     return [p for p in load_store()["products"] if p.get("active", True)]
@@ -216,8 +355,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def show_products(q):
     items = catalog()
     if not items:
-        await edit(q, "🛒 Abhi products add nahi hue. Admin panel se Arnav products import karein.", kb([back()]))
-        return
+        try:
+            total, added, updated, skipped = import_arnav_into_store()
+            items = catalog()
+            if not items:
+                await edit(q, f"Arnav API se {total} products response aaye, lekin unke usable plans/prices nahi mile.", kb([back()]))
+                return
+        except Exception as exc:
+            log.exception("Live Arnav product fetch failed")
+            await edit(q, f"❌ Arnav products load nahi hue.\n{str(exc)[:250]}\n\nAdmin API_KEY check kare.", kb([back()]))
+            return
     rows = [[InlineKeyboardButton("📦 " + p["name"][:45], callback_data=f"prod:{p['id']}")] for p in items[:50]]
     rows.append(back())
     await edit(q, "🛒 BHULLARCHEATS STORE\nProduct select karein:", kb(rows))
@@ -359,32 +506,12 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit(q, "Payment ka UTR / transaction reference number bhejein:", kb([back("funds")]))
         elif d == "admin" and is_admin(user): await admin_panel(q)
         elif d == "import" and is_admin(user):
-            remote = fetch_arnav_products()
-            added = 0
-            def work(data):
-                nonlocal added
-                known = {str(x.get("arnav_pid")) for x in data["products"]}
-                for item in remote:
-                    pid = str(item.get("pid") or item.get("id") or "")
-                    name = item.get("product_name") or item.get("name") or "Product"
-                    if pid and pid in known: continue
-                    plans = []
-                    for pl in item.get("durations", item.get("plans", [])) or []:
-                        if isinstance(pl, dict):
-                            pname = pl.get("plan") or pl.get("duration") or pl.get("name") or "Plan"
-                            price = pl.get("reseller_price", pl.get("price", 0))
-                            try:
-                                if Decimal(str(price)) > 0:
-                                    plans.append({"name": str(pname), "price": str(Decimal(str(price)))})
-                            except Exception: pass
-                    data["products"].append({
-                        "id": uuid.uuid4().hex[:8], "arnav_pid": pid,
-                        "name": str(name), "description": item.get("description", ""),
-                        "active": True, "plans": plans
-                    })
-                    added += 1
-            update_store(work)
-            await edit(q, f"✅ Import complete. New products: {added}\nSelling prices ko launch se pehle check karein.", kb([back("admin")]))
+            total, added, updated, skipped = import_arnav_into_store()
+            await edit(
+                q,
+                f"✅ Arnav sync complete.\nAPI products: {total}\nNew: {added}\nUpdated: {updated}\nSkipped: {skipped}\n\nAdmin-edited matching plan prices preserve kiye gaye hain.",
+                kb([back("admin")])
+            )
         elif d == "add_product" and is_admin(user):
             context.user_data["action"] = "add_product"
             await edit(q, "Format:\nProduct Name | Plan Name | Price\nExample: VIP | 7 Days | 350", kb([back("admin")]))
