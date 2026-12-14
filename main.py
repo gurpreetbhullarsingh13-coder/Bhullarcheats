@@ -63,7 +63,7 @@ async def buttons(update: Update, context):
             for item in items:
                 if not isinstance(item, dict):
                     continue
-                result += f"📦 {item.get('name', 'Product')}\n"
+                result += f"📦 {item.get('product_name', 'Product')}\n"
 
             await query.message.reply_text(result[:4000])
 
