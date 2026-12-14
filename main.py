@@ -13,6 +13,7 @@ log = logging.getLogger("bhullarcheats")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ARNAV_KEY = os.getenv("API_KEY", "")
 FAM_KEY = os.getenv("FAMGATEWAY_API_KEY", "")
+FAM_WEBHOOK_SECRET = os.getenv("FAMGATEWAY_WEBHOOK_SECRET", "") or FAM_KEY
 SB_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SB_KEY = os.getenv("SUPABASE_KEY", "")
 ADMIN_ID = 9130204509
@@ -126,7 +127,7 @@ def verify_fam_order(order_id):
     return r.json()
 
 def handle_webhook(raw, signature):
-    expected = hmac.new(FAM_KEY.encode(), raw, hashlib.sha256).hexdigest()
+    expected = hmac.new(FAM_WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
     if not signature or not hmac.compare_digest(expected, signature):
         raise PermissionError("Invalid FamGateway signature")
     event = json.loads(raw.decode("utf-8"))
@@ -243,22 +244,46 @@ async def funds(q):
             [InlineKeyboardButton("✍️ Custom ₹50–₹10,000", callback_data="fundcustom")], back_row()]
     await edit_or_reply(q, "💳 ADD FUNDS\nChoose amount (₹50–₹10,000):", kb(rows))
 
+def fam_qr_image(order):
+    # FamGateway response keys can vary by account/API version. Only use a returned image URL/data URI.
+    for key in ("qr_url", "qr_image_url", "qr_code_url", "qr_image", "qr"):
+        value = order.get(key)
+        if isinstance(value, str) and (value.startswith("https://") or value.startswith("http://") or value.startswith("data:image/")):
+            return value
+    return None
+
+async def send_payment_details(q, user, amount, order):
+    order_id = str(order.get("order_id") or order.get("id") or "")
+    if not order_id:
+        raise ValueError("FamGateway response did not include order_id")
+    payable = order.get("payable_amount", order.get("amount", amount))
+    sb_post("payments", {"telegram_id": user.id, "gateway_order_id": order_id,
+                         "amount": float(amount), "status": "pending", "credited": False})
+    image_url = fam_qr_image(order)
+    checkout = order.get("checkout_url") or order.get("payment_url")
+    rows = []
+    if checkout:
+        rows.append([InlineKeyboardButton("💳 OPEN PAYMENT PAGE", url=str(checkout))])
+    rows.append(back_row("funds"))
+    caption = (f"💳 FAMPAY PAYMENT\nOrder: {order_id}\nAmount: {money(payable)}\n\n"
+               "QR scan karke payment karein. Wallet sirf FamGateway verification ke baad automatically credit hoga.")
+    if image_url:
+        # Show the actual gateway-provided QR in Telegram, not just a link.
+        try:
+            await q.message.reply_photo(photo=image_url, caption=caption, reply_markup=kb(rows))
+            try: await q.delete_message()
+            except Exception: pass
+            return
+        except Exception:
+            log.exception("FamGateway QR image could not be sent; falling back to payment page")
+    await edit_or_reply(q, caption + "\n\nQR image response mein nahi mila. Payment page open karein.", kb(rows))
+
 async def make_payment(q, user, amount):
     if amount < 50 or amount > 10000:
         await edit_or_reply(q, "Amount ₹50 se ₹10,000 ke beech hona chahiye.", kb([back_row("funds")]))
         return
     order = create_fam_order(amount, user)
-    order_id = order["order_id"]
-    payable = order.get("payable_amount", order.get("amount", amount))
-    sb_post("payments", {"telegram_id": user.id, "gateway_order_id": order_id,
-                         "amount": float(amount), "status": "pending", "credited": False})
-    rows = []
-    if order.get("qr_url"):
-        rows.append([InlineKeyboardButton("📷 OPEN QR", url=order["qr_url"])])
-    if order.get("checkout_url"):
-        rows.append([InlineKeyboardButton("💳 PAY NOW", url=order["checkout_url"])])
-    rows.append(back_row("funds"))
-    await edit_or_reply(q, f"💳 PAYMENT CREATED\nOrder: {order_id}\nAmount: {money(payable)}\n\nPay within 5 minutes. Wallet automatic credit sirf gateway verification ke baad hoga.", kb(rows))
+    await send_payment_details(q, user, amount, order)
 
 async def admin_panel(q):
     rows = [
@@ -267,6 +292,8 @@ async def admin_panel(q):
         [InlineKeyboardButton("✏️ Edit Selling Price", callback_data="admin_edit")],
         [InlineKeyboardButton("🗑️ Delete Product", callback_data="admin_delete")],
         [InlineKeyboardButton("👥 Customers", callback_data="admin_customers")],
+        [InlineKeyboardButton("➕ Add Wallet Balance", callback_data="admin_wallet_add")],
+        [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
         [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
         [InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
         back_row()
@@ -339,14 +366,19 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = int(d.split(":")[1])
             sb_patch("products", {"id": f"eq.{pid}"}, {"active": False})
             await edit_or_reply(q, "✅ Product hidden from store.", kb([back_row("admin")]))
+        elif d in ("admin_wallet_add", "admin_wallet_deduct"):
+            if not is_admin(user): return
+            context.user_data["action"] = d
+            mode = "ADD" if d == "admin_wallet_add" else "DEDUCT"
+            await edit_or_reply(q, f"{mode} WALLET\nCustomer Telegram ID aur amount bhejo is format mein:\n123456789 | 100\n\nReason optional hai: ID | amount | reason", kb([back_row("admin")]))
         elif d == "admin_customers":
             if not is_admin(user): return
             rows = sb_get("customers", {"select": "telegram_id,name,wallet_balance", "order": "created_at.desc", "limit": "20"})
             await edit_or_reply(q, "👥 CUSTOMERS\n" + ("\n".join(f"{x['name']} | {x['telegram_id']} | {money(x['wallet_balance'])}" for x in rows) if rows else "No customers"), kb([back_row("admin")]))
         elif d == "admin_payments":
             if not is_admin(user): return
-            rows = sb_get("payments", {"select": "gateway_order_id,telegram_id,amount,status,credited", "order": "id.desc", "limit": "20"})
-            await edit_or_reply(q, "💳 PAYMENTS\n" + ("\n".join(f"{x['gateway_order_id']} | {x['telegram_id']} | {money(x['amount'])} | {x['status']} | credited={x['credited']}" for x in rows) if rows else "No payments"), kb([back_row("admin")]))
+            rows = sb_get("payments", {"select": "gateway_order_id,telegram_id,amount,status,credited,utr,transaction_id", "order": "id.desc", "limit": "20"})
+            await edit_or_reply(q, "💳 PAYMENTS\n" + ("\n\n".join(f"Order: {x['gateway_order_id']}\nUser: {x['telegram_id']} | {money(x['amount'])}\nStatus: {x['status']} | credited={x['credited']}\nUTR: {x.get('utr') or x.get('transaction_id') or '-'}" for x in rows) if rows else "No payments"), kb([back_row("admin")]))
         elif d == "admin_orders":
             if not is_admin(user): return
             rows = sb_get("orders", {"select": "id,telegram_id,amount,status", "order": "id.desc", "limit": "20"})
@@ -367,12 +399,18 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if amount != amount.quantize(Decimal("0.01")) or amount < 50 or amount > 10000: raise ValueError()
             await update.message.reply_text("Payment order create kar raha hoon…")
             order = create_fam_order(amount, user)
-            oid = order["order_id"]
+            oid = str(order.get("order_id") or order.get("id") or "")
+            if not oid: raise ValueError("FamGateway order ID missing")
             sb_post("payments", {"telegram_id": user.id, "gateway_order_id": oid, "amount": float(amount), "status": "pending", "credited": False})
             buttons = []
-            if order.get("qr_url"): buttons.append([InlineKeyboardButton("📷 OPEN QR", url=order["qr_url"])])
-            if order.get("checkout_url"): buttons.append([InlineKeyboardButton("💳 PAY NOW", url=order["checkout_url"])])
-            await update.message.reply_text(f"Order: {oid}\nAmount: {money(order.get('payable_amount', amount))}\nPay within 5 minutes.", reply_markup=kb(buttons))
+            checkout = order.get("checkout_url") or order.get("payment_url")
+            if checkout: buttons.append([InlineKeyboardButton("💳 OPEN PAYMENT PAGE", url=str(checkout))])
+            image_url = fam_qr_image(order)
+            caption = f"💳 FAMPAY PAYMENT\nOrder: {oid}\nAmount: {money(order.get('payable_amount', amount))}\n\nQR scan karke payment karein. Wallet automatic credit sirf verification ke baad hoga."
+            if image_url:
+                await update.message.reply_photo(photo=image_url, caption=caption, reply_markup=kb(buttons or [[InlineKeyboardButton("⬅️ MENU", callback_data="home")]]))
+            else:
+                await update.message.reply_text(caption + "\nQR image response mein nahi mila; payment page open karein.", reply_markup=kb(buttons or [back_row()]))
             context.user_data.pop("action", None)
         except Exception:
             await update.message.reply_text("Valid amount ₹50–₹10,000 bhejo. Order create nahi hua.")
@@ -381,7 +419,22 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("action", None); return
     msg = update.message.text.strip()
     try:
-        if action == "admin_add":
+        if action in ("admin_wallet_add", "admin_wallet_deduct"):
+            parts = [x.strip() for x in msg.split("|", 2)]
+            if len(parts) < 2: raise ValueError("Expected telegram_id | amount")
+            target_id = int(parts[0])
+            amount = Decimal(parts[1])
+            reason = parts[2] if len(parts) == 3 and parts[2] else "Admin adjustment"
+            if amount <= 0 or amount != amount.quantize(Decimal("0.01")): raise ValueError("Invalid amount")
+            # The DB RPC performs the balance change and ledger insert in one transaction.
+            rpc = requests.post(f"{SB_URL}/rest/v1/rpc/admin_adjust_wallet",
+                headers=sb_headers("return=minimal"),
+                json={"p_telegram_id": target_id, "p_amount": float(amount),
+                      "p_type": "credit" if action == "admin_wallet_add" else "debit",
+                      "p_description": reason}, timeout=20)
+            rpc.raise_for_status()
+            await update.message.reply_text(f"✅ Wallet updated for {target_id}: {money(amount)} ({'Added' if action == 'admin_wallet_add' else 'Deducted'}).")
+        elif action == "admin_add":
             parts = [x.strip() for x in msg.split("|")]
             if len(parts) not in (3,4): raise ValueError()
             name, plan, price = parts[:3]
