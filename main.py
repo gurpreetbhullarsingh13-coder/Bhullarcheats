@@ -43,7 +43,7 @@ async def buttons(update: Update, context):
     if query.data == "products":
         try:
             r = requests.get(
-               "https://arnavreseller.shop/api/v1/products",
+               "https://arnavreseller.shop/api/v1/reseller/products",
                 headers={"X-API-Key": API_KEY},
                 timeout=20
             )
