@@ -14,12 +14,10 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ARNAV_KEY = os.getenv("API_KEY", "")
 FAM_KEY = os.getenv("FAMGATEWAY_API_KEY", "")
 FAM_WEBHOOK_SECRET = os.getenv("FAMGATEWAY_WEBHOOK_SECRET", "") or FAM_KEY
-SB_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
-if SB_URL.endswith("/rest/v1"):
-    SB_URL = SB_URL[:-len("/rest/v1")].rstrip("/")
+SB_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SB_KEY = os.getenv("SUPABASE_KEY", "")
 ADMIN_ID = 9130204509
-BASE = "https://arnavreseller.shop/api/v1/reseller/products"
+BASE = "https://arnavreseller.shop/api/v1/reseller"
 FAM_BASE = "https://famgateway.in/api"
 PORT = int(os.getenv("PORT", "10000"))
 SUPPORT = os.getenv("SUPPORT_CONTACT", "Contact Admin")
@@ -93,22 +91,10 @@ def main_keyboard(user):
 
 # ---------- Arnav reseller ----------
 def arnav_get_products():
-    r = requests.get(BASE, headers={"X-API-Key": ARNAV_KEY, "Accept": "application/json"}, timeout=25)
+    r = requests.get(f"{BASE}/products", headers={"X-API-Key": ARNAV_KEY}, timeout=25)
     r.raise_for_status()
     data = r.json()
-    items = data
-    for _ in range(4):
-        if isinstance(items, list):
-            break
-        if not isinstance(items, dict):
-            break
-        if isinstance(items.get("products"), list):
-            items = items["products"]
-            break
-        if "data" in items:
-            items = items["data"]
-            continue
-        break
+    items = data if isinstance(data, list) else data.get("products", data.get("data", []))
     if not isinstance(items, list):
         raise ValueError("Unexpected Arnav products response")
     return items
@@ -302,9 +288,11 @@ async def make_payment(q, user, amount):
 async def admin_panel(q):
     rows = [
         [InlineKeyboardButton("📥 Import Arnav Products", callback_data="admin_import")],
-        [InlineKeyboardButton("➕ Add Manual Product", callback_data="admin_add")],
-        [InlineKeyboardButton("✏️ Edit Selling Price", callback_data="admin_edit")],
-        [InlineKeyboardButton("🗑️ Delete Product", callback_data="admin_delete")],
+        [InlineKeyboardButton("➕ Add New Panel", callback_data="admin_add_panel")],
+        [InlineKeyboardButton("🛠️ Manage Panels", callback_data="admin_manage")],
+        [InlineKeyboardButton("➕ Add Plan", callback_data="admin_add_plan")],
+        [InlineKeyboardButton("✏️ Edit Plan / Price", callback_data="admin_edit_plan")],
+        [InlineKeyboardButton("🗑️ Delete Plan", callback_data="admin_delete_plan")],
         [InlineKeyboardButton("👥 Customers", callback_data="admin_customers")],
         [InlineKeyboardButton("➕ Add Wallet Balance", callback_data="admin_wallet_add")],
         [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
@@ -312,7 +300,7 @@ async def admin_panel(q):
         [InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
         back_row()
     ]
-    await edit_or_reply(q, "⚙️ ADMIN PANEL\nManage store:", kb(rows))
+    await edit_or_reply(q, "⚙️ ADMIN PANEL\nPanels aur prices yahan se manage karo:", kb(rows))
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
@@ -335,6 +323,96 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif d == "fundcustom":
             context.user_data["action"] = "fundcustom"
             await edit_or_reply(q, "₹50 se ₹10,000 tak amount bhejo:", kb([back_row("funds")]))
+        elif d == "admin_manage":
+            if not is_admin(user): return
+            products = sb_get("products", {"select": "id,name,active", "order": "id.asc", "limit": "200"})
+            rows = [[InlineKeyboardButton(f"{'🟢' if p.get('active') else '⚫'} {p['name'][:38]}", callback_data=f"manageprod:{p['id']}")] for p in products]
+            rows.append(back_row("admin"))
+            await edit_or_reply(q, "🛠️ MANAGE PANELS\n🟢 Active | ⚫ Hidden\nPanel select karo:", kb(rows))
+        elif d.startswith("manageprod:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            found = sb_get("products", {"id": f"eq.{pid}", "select": "*", "limit": "1"})
+            if not found:
+                await edit_or_reply(q, "Panel nahi mila.", kb([back_row("admin_manage")]))
+                return
+            p = found[0]
+            status = "Active" if p.get("active") else "Hidden"
+            toggle_label = "🙈 Hide Panel" if p.get("active") else "👁️ Show Panel"
+            rows = [
+                [InlineKeyboardButton("✏️ Edit Panel Name", callback_data=f"editname:{pid}")],
+                [InlineKeyboardButton(toggle_label, callback_data=f"toggleprod:{pid}")],
+                [InlineKeyboardButton("➕ Add Plan", callback_data=f"addplan:{pid}")],
+                [InlineKeyboardButton("🗑️ Delete Panel", callback_data=f"deleteprod:{pid}")],
+                back_row("admin_manage")
+            ]
+            await edit_or_reply(q, f"📦 {p['name']}\nStatus: {status}\nPanel ID: {pid}", kb(rows))
+        elif d.startswith("editname:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            context.user_data["action"] = f"editname:{pid}"
+            await edit_or_reply(q, "Panel ka naya naam bhejo:", kb([back_row(f"manageprod:{pid}")]))
+        elif d.startswith("toggleprod:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            found = sb_get("products", {"id": f"eq.{pid}", "select": "active", "limit": "1"})
+            if not found: raise ValueError("Panel not found")
+            new_status = not bool(found[0].get("active"))
+            sb_patch("products", {"id": f"eq.{pid}"}, {"active": new_status})
+            await edit_or_reply(q, "✅ Panel shown in store." if new_status else "✅ Panel hidden from store.", kb([back_row(f"manageprod:{pid}")]))
+        elif d.startswith("deleteprod:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            # Soft delete: old orders and keys remain untouched.
+            sb_patch("products", {"id": f"eq.{pid}"}, {"active": False})
+            sb_patch("plans", {"product_id": f"eq.{pid}"}, {"active": False})
+            await edit_or_reply(q, "✅ Panel aur uske plans store se remove kar diye. Purane orders/keys safe hain.", kb([back_row("admin_manage")]))
+        elif d == "admin_add_panel":
+            if not is_admin(user): return
+            context.user_data["action"] = "admin_add_panel"
+            await edit_or_reply(q, "Panel add karne ke liye bhejo:\nPanel Name | Arnav PID (optional)\nExample: Free Fire VIP | 42\nPID nahi hai to sirf panel name bhejo.", kb([back_row("admin")]))
+        elif d == "admin_add_plan":
+            if not is_admin(user): return
+            products = sb_get("products", {"select": "id,name", "active": "eq.true", "order": "id.asc", "limit": "200"})
+            rows = [[InlineKeyboardButton(p["name"][:40], callback_data=f"addplan:{p['id']}")] for p in products]
+            rows.append(back_row("admin"))
+            await edit_or_reply(q, "Kis panel mein plan add karna hai?", kb(rows))
+        elif d.startswith("addplan:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            context.user_data["action"] = f"addplan:{pid}"
+            await edit_or_reply(q, "Plan aur apni selling price bhejo:\nPlan Name | Selling Price\nExample: 1 Day | 150", kb([back_row(f"manageprod:{pid}")]))
+        elif d == "admin_edit_plan":
+            if not is_admin(user): return
+            products = sb_get("products", {"select": "id,name", "active": "eq.true", "order": "id.asc", "limit": "200"})
+            rows = [[InlineKeyboardButton(p["name"][:40], callback_data=f"editplans:{p['id']}")] for p in products]
+            rows.append(back_row("admin"))
+            await edit_or_reply(q, "Price edit karne ke liye panel select karo:", kb(rows))
+        elif d.startswith("editplans:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*", "order": "id.asc"})
+            rows = [[InlineKeyboardButton(f"{x['plan_name'][:28]} — {money(x['selling_price'])}", callback_data=f"setprice:{x['id']}")] for x in plans]
+            rows.append(back_row("admin_edit_plan"))
+            await edit_or_reply(q, "Plan select karo. Yahan aapki customer selling price dikhegi:", kb(rows))
+        elif d == "admin_delete_plan":
+            if not is_admin(user): return
+            products = sb_get("products", {"select": "id,name", "active": "eq.true", "order": "id.asc", "limit": "200"})
+            rows = [[InlineKeyboardButton(p["name"][:40], callback_data=f"delplans:{p['id']}")] for p in products]
+            rows.append(back_row("admin"))
+            await edit_or_reply(q, "Kis panel ka plan delete karna hai?", kb(rows))
+        elif d.startswith("delplans:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*", "order": "id.asc"})
+            rows = [[InlineKeyboardButton(f"{x['plan_name'][:30]} — {money(x['selling_price'])}", callback_data=f"deleteplan:{x['id']}")] for x in plans]
+            rows.append(back_row("admin_delete_plan"))
+            await edit_or_reply(q, "Delete karne wala plan select karo:", kb(rows))
+        elif d.startswith("deleteplan:"):
+            if not is_admin(user): return
+            plan_id = int(d.split(":")[1])
+            sb_patch("plans", {"id": f"eq.{plan_id}"}, {"active": False})
+            await edit_or_reply(q, "✅ Plan store se delete kar diya. Purane orders safe hain.", kb([back_row("admin_delete_plan")]))
         elif d == "admin_import":
             if not is_admin(user): return
             remote = arnav_get_products()
@@ -433,7 +511,27 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("action", None); return
     msg = update.message.text.strip()
     try:
-        if action in ("admin_wallet_add", "admin_wallet_deduct"):
+        if action.startswith("editname:"):
+            pid = int(action.split(":")[1])
+            if not msg or len(msg) > 80: raise ValueError("Invalid panel name")
+            sb_patch("products", {"id": f"eq.{pid}"}, {"name": msg})
+            await update.message.reply_text(f"✅ Panel name updated: {msg}")
+        elif action == "admin_add_panel":
+            parts = [x.strip() for x in msg.split("|", 1)]
+            if not parts[0] or len(parts[0]) > 80: raise ValueError("Invalid panel name")
+            arnav_pid = int(parts[1]) if len(parts) == 2 and parts[1] else None
+            sb_post("products", {"name": parts[0], "arnav_pid": arnav_pid, "description": "", "active": True})
+            await update.message.reply_text(f"✅ New panel added: {parts[0]}\nAb Admin Panel > Add Plan se plans aur price add karo.")
+        elif action.startswith("addplan:"):
+            pid = int(action.split(":")[1])
+            parts = [x.strip() for x in msg.split("|", 1)]
+            if len(parts) != 2 or not parts[0]: raise ValueError("Use Plan Name | Selling Price")
+            amount_text = parts[1].replace("₹", "").replace(",", "").strip()
+            amount = Decimal(amount_text)
+            if amount <= 0 or amount != amount.quantize(Decimal("0.01")): raise ValueError("Invalid price")
+            sb_post("plans", {"product_id": pid, "plan_name": parts[0], "selling_price": float(amount), "active": True})
+            await update.message.reply_text(f"✅ Plan added: {parts[0]} — {money(amount)}")
+        elif action in ("admin_wallet_add", "admin_wallet_deduct"):
             parts = [x.strip() for x in msg.split("|", 2)]
             if len(parts) < 2: raise ValueError("Expected telegram_id | amount")
             target_id = int(parts[0])
@@ -460,8 +558,8 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"✅ Added {name} — {plan} {money(amount)}")
         elif action.startswith("setprice:"):
             plan_id = int(action.split(":")[1])
-            amount = Decimal(msg)
-            if amount <= 0: raise ValueError()
+            amount = Decimal(msg.replace("₹", "").replace(",", "").strip())
+            if amount <= 0 or amount != amount.quantize(Decimal("0.01")): raise ValueError()
             sb_patch("plans", {"id": f"eq.{plan_id}"}, {"selling_price": float(amount)})
             await update.message.reply_text(f"✅ Selling price updated: {money(amount)}")
         else:
