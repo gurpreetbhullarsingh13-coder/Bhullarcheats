@@ -11,7 +11,7 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bhullarcheats")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-ARNAV_KEY = os.getenv("API_KEY", "")
+ARNAV_KEY = os.getenv("RESELLER_API_KEY") or os.getenv("API_KEY", "")
 FAM_KEY = os.getenv("FAMGATEWAY_API_KEY", "")
 FAM_WEBHOOK_SECRET = os.getenv("FAMGATEWAY_WEBHOOK_SECRET", "") or FAM_KEY
 SB_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
@@ -532,7 +532,7 @@ async def purchase_plan(q, user, product_id, plan_id):
         license_key = arnav_extract_key(body)
         arnav_order_id = str(body.get("order_id") or body.get("id") or "")
         if not license_key:
-            log.error("Arnav response had no recognizable key for local order %s: %s", order_id, result)
+            log.error("Arnav response had no recognizable key for local order %s; response fields=%s", order_id, sorted(body.keys()))
             await edit_or_reply(
                 q,
                 f"⚠️ Order #{order_id} ka result confirm nahi hua. Safety ke liye amount hold par hai. Duplicate purchase mat karna; admin order check karega.",
@@ -991,7 +991,7 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("action", None)
 
 def main():
-    missing = [k for k,v in {"BOT_TOKEN":BOT_TOKEN, "API_KEY":ARNAV_KEY, "FAMGATEWAY_API_KEY":FAM_KEY,
+    missing = [k for k,v in {"BOT_TOKEN":BOT_TOKEN, "RESELLER_API_KEY (or legacy API_KEY)":ARNAV_KEY, "FAMGATEWAY_API_KEY":FAM_KEY,
                              "SUPABASE_URL":SB_URL, "SUPABASE_KEY":SB_KEY}.items() if not v]
     if missing: raise RuntimeError("Missing Render environment variables: " + ", ".join(missing))
     # Validate reseller credentials and pause startup if access is disabled/revoked.
