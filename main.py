@@ -14,7 +14,9 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ARNAV_KEY = os.getenv("API_KEY", "")
 FAM_KEY = os.getenv("FAMGATEWAY_API_KEY", "")
 FAM_WEBHOOK_SECRET = os.getenv("FAMGATEWAY_WEBHOOK_SECRET", "") or FAM_KEY
-SB_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
+SB_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+if SB_URL.endswith("/rest/v1"):
+    SB_URL = SB_URL[:-len("/rest/v1")].rstrip("/")
 SB_KEY = os.getenv("SUPABASE_KEY", "")
 ADMIN_ID = 9130204509
 BASE = "https://arnavreseller.shop/api/v1/reseller"
