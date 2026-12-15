@@ -480,7 +480,6 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_messages))
     log.info("Bhullarcheats started; webhook path /famgateway-webhook")
