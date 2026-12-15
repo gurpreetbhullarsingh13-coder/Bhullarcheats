@@ -19,7 +19,7 @@ if SB_URL.endswith("/rest/v1"):
     SB_URL = SB_URL[:-len("/rest/v1")].rstrip("/")
 SB_KEY = os.getenv("SUPABASE_KEY", "")
 ADMIN_ID = 9130204509
-BASE = "https://arnavreseller.shop/api/v1/reseller"
+BASE = "https://arnavreseller.shop/api/v1/reseller/products"
 FAM_BASE = "https://famgateway.in/api"
 PORT = int(os.getenv("PORT", "10000"))
 SUPPORT = os.getenv("SUPPORT_CONTACT", "Contact Admin")
