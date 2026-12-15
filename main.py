@@ -1,4 +1,4 @@
-import os, json, hmac, hashlib, threading, logging, uuid
+import os, json, hmac, hashlib, threading, logging, uuid, asyncio
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
@@ -98,6 +98,204 @@ def arnav_get_products():
     if not isinstance(items, list):
         raise ValueError("Unexpected Arnav products response")
     return items
+
+
+# ---------- Arnav key purchase ----------
+def arnav_generate_key(arnav_pid, exact_plan, idempotency_key):
+    payload = {
+        "pid": int(arnav_pid),
+        "plan": str(exact_plan),
+        "quantity": 1,
+        "idempotency_key": str(idempotency_key),
+    }
+    response = requests.post(
+        f"{BASE}/keys/generate",
+        headers={"X-API-Key": ARNAV_KEY, "Content-Type": "application/json"},
+        json=payload,
+        timeout=100,
+    )
+    try:
+        data = response.json()
+    except Exception:
+        data = {}
+    if response.status_code >= 400:
+        detail = data.get("detail") if isinstance(data, dict) else None
+        if isinstance(detail, dict):
+            code = str(detail.get("code") or "")
+            message = str(detail.get("error") or detail.get("message") or detail)
+        else:
+            code = str(data.get("code") or data.get("error") or "") if isinstance(data, dict) else ""
+            message = str(detail or data or response.text)
+        raise RuntimeError(f"ARNAV_{response.status_code}:{code}:{message}")
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected Arnav generate response")
+    return data
+
+
+def arnav_extract_key(data):
+    keys = data.get("keys")
+    if isinstance(keys, list) and keys:
+        first = keys[0]
+        if isinstance(first, str):
+            return first
+        if isinstance(first, dict):
+            return first.get("key") or first.get("license_key") or first.get("value")
+    key_text = data.get("key_text")
+    if isinstance(key_text, str) and key_text.strip():
+        return key_text.strip()
+    return data.get("key") or data.get("license_key")
+
+
+def rpc(name, payload):
+    # Representation is required for reserve_arnav_purchase, which returns an order ID.
+    response = requests.post(
+        f"{SB_URL}/rest/v1/rpc/{name}",
+        headers=sb_headers("return=representation"),
+        json=payload,
+        timeout=30,
+    )
+    response.raise_for_status()
+    if not response.content:
+        return None
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+async def purchase_plan(q, user, product_id, plan_id):
+    ensure_customer(user)
+    products = sb_get(
+        "products",
+        {"id": f"eq.{product_id}", "active": "eq.true", "select": "*", "limit": "1"},
+    )
+    plans = sb_get(
+        "plans",
+        {"id": f"eq.{plan_id}", "product_id": f"eq.{product_id}",
+         "active": "eq.true", "select": "*", "limit": "1"},
+    )
+    if not products or not plans:
+        await edit_or_reply(q, "❌ Product ya plan available nahi hai.", kb([back_row("products")]))
+        return
+
+    product, plan = products[0], plans[0]
+    if not product.get("arnav_pid"):
+        await edit_or_reply(q, "❌ Is panel ka Arnav PID set nahi hai. Admin se contact karo.", kb([back_row("products")]))
+        return
+
+    exact_plan = str(plan["plan_name"])
+    amount = Decimal(str(plan["selling_price"]))
+    if amount <= 0:
+        await edit_or_reply(q, "❌ Is plan ki price sahi set nahi hai. Admin se contact karo.", kb([back_row("products")]))
+        return
+    idem = str(uuid.uuid4())
+
+    try:
+        reserved = rpc("reserve_arnav_purchase", {
+            "p_telegram_id": int(user.id),
+            "p_product_id": int(product_id),
+            "p_plan_id": int(plan_id),
+            "p_amount": float(amount),
+            "p_arnav_pid": int(product["arnav_pid"]),
+            "p_arnav_plan": exact_plan,
+            "p_idempotency_key": idem,
+        })
+        if isinstance(reserved, list):
+            reserved = reserved[0] if reserved else None
+        if isinstance(reserved, dict):
+            reserved = reserved.get("reserve_arnav_purchase") or reserved.get("id") or reserved.get("order_id")
+        if not reserved:
+            raise ValueError("Supabase did not return local order ID")
+        order_id = int(reserved)
+    except requests.HTTPError as exc:
+        body = exc.response.text if exc.response is not None else ""
+        if "INSUFFICIENT_CUSTOMER_WALLET" in body:
+            await edit_or_reply(
+                q,
+                f"❌ Wallet balance kam hai.\nPlan price: {money(amount)}\nYour balance: {money(wallet(user.id))}",
+                kb([[InlineKeyboardButton("💳 ADD FUNDS", callback_data="funds")], back_row("products")]),
+            )
+            return
+        log.exception("Could not reserve purchase")
+        await edit_or_reply(q, "❌ Wallet/order reserve nahi hua. Koi paisa deduct nahi hua. Admin se contact karo.", kb([back_row("products")]))
+        return
+    except Exception:
+        log.exception("Could not reserve purchase")
+        await edit_or_reply(q, "❌ Purchase start nahi hua. Koi paisa deduct nahi hua.", kb([back_row("products")]))
+        return
+
+    await edit_or_reply(q, f"⏳ Order #{order_id} process ho raha hai. Please wait…", None)
+
+    try:
+        # On timeout or IDEMPOTENCY_IN_PROGRESS, retry with the SAME UUID and payload.
+        result = None
+        for attempt in range(4):
+            try:
+                result = await asyncio.to_thread(
+                    arnav_generate_key, product["arnav_pid"], exact_plan, idem
+                )
+                break
+            except RuntimeError as exc:
+                err = str(exc)
+                if "IDEMPOTENCY_IN_PROGRESS" in err and attempt < 3:
+                    await asyncio.sleep(15)
+                    continue
+                raise
+            except requests.Timeout:
+                if attempt < 3:
+                    await asyncio.sleep(15)
+                    continue
+                raise
+        if result is None:
+            raise RuntimeError("ARNAV_RESULT_UNCONFIRMED")
+
+        body = result.get("data") if isinstance(result.get("data"), dict) else result
+        license_key = arnav_extract_key(body)
+        arnav_order_id = str(body.get("order_id") or body.get("id") or "")
+        if not license_key:
+            log.error("Arnav response had no recognizable key for local order %s: %s", order_id, result)
+            await edit_or_reply(q, f"⚠️ Order #{order_id} ka result confirm nahi hua. Safety ke liye amount hold par hai. Duplicate purchase mat karna; admin order check karega.", kb([back_row("orders")]))
+            return
+
+        rpc("complete_arnav_purchase", {
+            "p_order_id": order_id,
+            "p_arnav_order_id": arnav_order_id,
+            "p_license_key": str(license_key),
+        })
+        await edit_or_reply(
+            q,
+            f"✅ PURCHASE SUCCESSFUL\n━━━━━━━━━━━━━━\nOrder: #{order_id}\nProduct: {product['name']}\nPlan: {exact_plan}\nPaid: {money(amount)}\n\n🔑 Your Key:\n`{license_key}`\n\nKey MY KEYS section mein bhi save hai.",
+            kb([back_row("home")]),
+        )
+    except Exception as exc:
+        error_text = str(exc)
+        log.exception("Arnav purchase failed for local order %s", order_id)
+
+        # These documented responses mean the supplier did not fulfill the purchase
+        # (or refunded its own wallet), so the customer's reserved amount can be returned.
+        definite_failure = any(code in error_text for code in (
+            "ARNAV_400:INVALID_PRODUCT_OR_PLAN",
+            "ARNAV_402:INSUFFICIENT_BALANCE",
+            "ARNAV_502:FULFILLMENT_FAILED",
+            "ARNAV_503:MAINTENANCE_ACTIVE",
+        ))
+        if definite_failure:
+            try:
+                rpc("refund_arnav_purchase", {
+                    "p_order_id": order_id,
+                    "p_reason": error_text[:250],
+                })
+                await edit_or_reply(q, f"❌ Purchase fail ho gaya. ₹{money(amount)} customer wallet mein refund kar diya gaya.\nOrder: #{order_id}", kb([back_row("products")]))
+                return
+            except Exception:
+                log.exception("Refund RPC failed for order %s", order_id)
+
+        await edit_or_reply(
+            q,
+            f"⚠️ Order #{order_id} abhi confirm nahi hua. Safety ke liye amount hold par hai; duplicate buy mat karna. Admin Arnav Orders check karke resolve karega.",
+            kb([back_row("orders")]),
+        )
+
 
 def get_catalog():
     products = sb_get("products", {"select": "*", "active": "eq.true", "order": "id.asc"})
@@ -476,10 +674,35 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             rows = sb_get("orders", {"select": "id,telegram_id,amount,status", "order": "id.desc", "limit": "20"})
             await edit_or_reply(q, "📦 ORDERS\n" + ("\n".join(f"#{x['id']} | {x['telegram_id']} | {money(x['amount'])} | {x['status']}" for x in rows) if rows else "No orders"), kb([back_row("admin")]))
         elif d.startswith("buy:"):
-            await edit_or_reply(q, "Purchase flow abhi disabled hai jab tak Arnav key-generation endpoint ka exact schema verify na ho. Customer wallet se paisa charge nahi hoga.", kb([back_row("products")]))
+            parts = d.split(":")
+            if len(parts) != 3:
+                raise ValueError("Invalid buy callback")
+            await purchase_plan(q, user, int(parts[1]), int(parts[2]))
     except Exception:
         log.exception("Callback failed: %s", d)
         await edit_or_reply(q, "❌ Error aaya. Render Logs check karo; koi payment/key charge nahi ki gayi.", kb([back_row()]))
+
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update.effective_user):
+        await update.message.reply_text("⛔ Admin access nahi hai.")
+        return
+    rows = [
+        [InlineKeyboardButton("📥 Import Arnav Products", callback_data="admin_import")],
+        [InlineKeyboardButton("➕ Add New Panel", callback_data="admin_add_panel")],
+        [InlineKeyboardButton("🛠️ Manage Panels", callback_data="admin_manage")],
+        [InlineKeyboardButton("➕ Add Plan", callback_data="admin_add_plan")],
+        [InlineKeyboardButton("✏️ Edit Plan / Price", callback_data="admin_edit_plan")],
+        [InlineKeyboardButton("🗑️ Delete Plan", callback_data="admin_delete_plan")],
+        [InlineKeyboardButton("👥 Customers", callback_data="admin_customers")],
+        [InlineKeyboardButton("➕ Add Wallet Balance", callback_data="admin_wallet_add")],
+        [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
+        [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
+        [InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
+        back_row()
+    ]
+    await update.message.reply_text("⚙️ ADMIN PANEL\nPanels aur prices yahan se manage karo:", reply_markup=kb(rows))
+
 
 async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action = context.user_data.get("action")
@@ -578,6 +801,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_messages))
     log.info("Bhullarcheats started; webhook path /famgateway-webhook")
