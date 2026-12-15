@@ -1,4 +1,4 @@
-import os, json, hmac, hashlib, threading, logging, uuid, asyncio
+import os, json, hmac, hashlib, threading, logging, uuid, asyncio, time
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote
@@ -21,6 +21,11 @@ BASE = "https://arnavreseller.shop/api/v1/reseller"
 FAM_BASE = "https://famgateway.in/api"
 PORT = int(os.getenv("PORT", "10000"))
 SUPPORT = os.getenv("SUPPORT_CONTACT", "Contact Admin")
+
+# Small in-process cache: supplier catalog for 3 minutes, maintenance state for 20 seconds.
+_arnav_cache_lock = threading.Lock()
+_arnav_products_cache = {"at": 0.0, "items": []}
+_arnav_status_cache = {"at": 0.0, "data": None}
 
 # ---------- Supabase REST helpers ----------
 def sb_headers(prefer="return=representation"):
@@ -90,14 +95,63 @@ def main_keyboard(user):
     return kb(rows)
 
 # ---------- Arnav reseller ----------
+def arnav_request(method, path, **kwargs):
+    if not ARNAV_KEY:
+        raise RuntimeError("API_KEY missing")
+    headers = kwargs.pop("headers", {})
+    headers.update({"X-API-Key": ARNAV_KEY, "Accept": "application/json"})
+    if method.upper() == "POST":
+        headers.setdefault("Content-Type", "application/json")
+    response = requests.request(method, f"{BASE}{path}", headers=headers, timeout=kwargs.pop("timeout", 30), **kwargs)
+    try:
+        data = response.json()
+    except ValueError:
+        data = {"detail": {"error": response.text[:500], "code": "INVALID_RESPONSE"}}
+    if not response.ok:
+        detail = data.get("detail", {}) if isinstance(data, dict) else {}
+        code = detail.get("code", "HTTP_ERROR") if isinstance(detail, dict) else "VALIDATION_ERROR"
+        message = detail.get("error", str(detail)) if isinstance(detail, dict) else str(detail)
+        raise RuntimeError(f"ARNAV_{response.status_code}:{code}:{message}")
+    return data
+
 def arnav_get_products():
-    r = requests.get(f"{BASE}/products", headers={"X-API-Key": ARNAV_KEY}, timeout=25)
-    r.raise_for_status()
-    data = r.json()
+    data = arnav_request("GET", "/products", timeout=30)
     items = data if isinstance(data, list) else data.get("products", data.get("data", []))
     if not isinstance(items, list):
         raise ValueError("Unexpected Arnav products response")
     return items
+
+def arnav_products_cached(force=False):
+    now = time.monotonic()
+    with _arnav_cache_lock:
+        if not force and _arnav_products_cache["items"] and now - _arnav_products_cache["at"] < 180:
+            return _arnav_products_cache["items"]
+    items = arnav_get_products()
+    with _arnav_cache_lock:
+        _arnav_products_cache.update({"at": time.monotonic(), "items": items})
+    return items
+
+def arnav_health(): return arnav_request("GET", "")
+def arnav_me(): return arnav_request("GET", "/me")
+def arnav_status(force=False):
+    now = time.monotonic()
+    with _arnav_cache_lock:
+        if not force and _arnav_status_cache["data"] is not None and now - _arnav_status_cache["at"] < 20:
+            return _arnav_status_cache["data"]
+    data = arnav_request("GET", "/status")
+    with _arnav_cache_lock:
+        _arnav_status_cache.update({"at": time.monotonic(), "data": data})
+    return data
+def arnav_orders(status="all", limit=20, offset=0):
+    return arnav_request("GET", "/orders", params={"status":status,"limit":limit,"offset":offset})
+def arnav_order(order_id): return arnav_request("GET", f"/orders/{quote(str(order_id), safe='')}")
+def arnav_transactions(): return arnav_request("GET", "/transactions")
+def arnav_logs(limit=50): return arnav_request("GET", "/logs", params={"limit":limit})
+def arnav_reset_options(key): return arnav_request("GET", "/keys/reset-options", params={"key":key})
+def arnav_reset(key, api_id, action, password=None):
+    body={"key":key,"api_id":str(api_id),"action":action}
+    if password is not None: body["password"]=password
+    return arnav_request("POST", "/keys/reset", json=body, timeout=90)
 
 def get_catalog():
     products = sb_get("products", {"select": "*", "active": "eq.true", "order": "id.asc"})
@@ -235,7 +289,9 @@ async def show_orders(q, user):
 async def show_keys(q, user):
     rows = sb_get("orders", {"telegram_id": f"eq.{user.id}", "status": "eq.success", "select": "id,license_key,created_at", "order": "id.desc", "limit": "20"})
     text = "🔑 MY KEYS\n\n" + ("\n\n".join(f"Order #{x['id']}\n`{x['license_key'] or 'Key unavailable'}`" for x in rows) if rows else "Abhi koi key nahi.")
-    await edit_or_reply(q, text, kb([back_row()]))
+    buttons = [[InlineKeyboardButton(f"⚙️ Manage key — Order #{x['id']}", callback_data=f"keymanage:{x['id']}")] for x in rows if x.get("license_key")]
+    buttons.append(back_row())
+    await edit_or_reply(q, text, kb(buttons))
 
 async def funds(q):
     rows = [[InlineKeyboardButton(f"₹{v}", callback_data=f"fundamt:{v}") for v in (50,100)],
@@ -298,6 +354,10 @@ async def admin_panel(q):
         [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
         [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
         [InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
+        [InlineKeyboardButton("📊 Arnav Account / Status", callback_data="arnav_info")],
+        [InlineKeyboardButton("🧾 Arnav Transactions", callback_data="arnav_transactions")],
+        [InlineKeyboardButton("📜 Arnav API Logs", callback_data="arnav_logs")],
+        [InlineKeyboardButton("📦 Arnav Orders", callback_data="arnav_orders")],
         back_row()
     ]
     await edit_or_reply(q, "⚙️ ADMIN PANEL\nPanels aur prices yahan se manage karo:", kb(rows))
@@ -311,33 +371,8 @@ def arnav_generate_key(arnav_pid, exact_plan, idempotency_key):
         "quantity": 1,
         "idempotency_key": str(idempotency_key),
     }
-    response = requests.post(
-        f"{BASE}/keys/generate",
-        headers={"X-API-Key": ARNAV_KEY, "Content-Type": "application/json"},
-        json=payload,
-        timeout=100,
-    )
-    try:
-        data = response.json()
-    except ValueError:
-        data = {}
-
-    if not response.ok:
-        detail = data.get("detail") if isinstance(data, dict) else None
-        if isinstance(detail, dict):
-            code = str(detail.get("code") or "")
-            message = str(detail.get("error") or detail.get("message") or detail)
-        elif isinstance(detail, list):
-            code = "VALIDATION_ERROR"
-            message = str(detail)
-        else:
-            code = str(data.get("code") or data.get("error") or "") if isinstance(data, dict) else ""
-            message = str(data.get("message") or detail or data or response.text) if isinstance(data, dict) else response.text
-        raise RuntimeError(f"ARNAV_{response.status_code}:{code}:{message}")
-
-    if not isinstance(data, dict):
-        raise ValueError("Unexpected Arnav generate response")
-    return data
+    # Supplier may take around a minute; keep timeout >= 90 seconds.
+    return arnav_request("POST", "/keys/generate", json=payload, timeout=100)
 
 
 def arnav_extract_key(data):
@@ -403,7 +438,30 @@ async def purchase_plan(q, user, product_id, plan_id):
         await edit_or_reply(q, "❌ Is plan ki price sahi set nahi hai. Admin se contact karo.", kb([back_row("products")]))
         return
 
-    # A unique UUID is created once and reused on every retry for this purchase.
+    # Check supplier maintenance and validate the exact live PID/plan before taking customer money.
+    try:
+        status = await asyncio.to_thread(arnav_status)
+        if status.get("maintenance"):
+            reason = status.get("maintenance_reason") or "Supplier maintenance chal rahi hai."
+            await edit_or_reply(q, f"⛔ Abhi purchase band hai. {reason}", kb([back_row("products")]))
+            return
+        live_products = await asyncio.to_thread(arnav_products_cached)
+        live_product = next((x for x in live_products if int(x.get("pid") or 0) == int(product["arnav_pid"])), None)
+        live_plans = (live_product or {}).get("durations", [])
+        if not any(isinstance(x, dict) and x.get("plan") == exact_plan for x in live_plans):
+            # Force a fresh catalog read once before rejecting a stale local plan.
+            live_products = await asyncio.to_thread(arnav_products_cached, True)
+            live_product = next((x for x in live_products if int(x.get("pid") or 0) == int(product["arnav_pid"])), None)
+            live_plans = (live_product or {}).get("durations", [])
+            if not any(isinstance(x, dict) and x.get("plan") == exact_plan for x in live_plans):
+                await edit_or_reply(q, "❌ Supplier ka plan update ho gaya hai. Admin ko Arnav Products re-import karne ko bolo.", kb([back_row("products")]))
+                return
+    except Exception as exc:
+        log.exception("Arnav pre-purchase check failed")
+        await edit_or_reply(q, f"⚠️ Supplier check abhi nahi ho paaya: {str(exc)[:250]}", kb([back_row("products")]))
+        return
+
+    # A unique UUID is created once, stored with the pending sale, and reused on every retry.
     idem = str(uuid.uuid4())
     try:
         reserved = await asyncio.to_thread(
@@ -506,6 +564,13 @@ async def purchase_plan(q, user, product_id, plan_id):
         error_text = str(exc)
         log.exception("Arnav purchase failed for local order %s", order_id)
 
+        # If supplier says the catalog changed, refresh it before resolving the local sale.
+        if "INVALID_PRODUCT_OR_PLAN" in error_text:
+            try:
+                await asyncio.to_thread(arnav_products_cached, True)
+            except Exception:
+                log.exception("Could not refresh Arnav catalog after INVALID_PRODUCT_OR_PLAN")
+
         # These supplier responses explicitly mean no key was delivered/charged.
         definite_failure = any(code in error_text for code in (
             "ARNAV_400:INVALID_PRODUCT_OR_PLAN",
@@ -556,6 +621,10 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
         [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
         [InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
+        [InlineKeyboardButton("📊 Arnav Account / Status", callback_data="arnav_info")],
+        [InlineKeyboardButton("🧾 Arnav Transactions", callback_data="arnav_transactions")],
+        [InlineKeyboardButton("📜 Arnav API Logs", callback_data="arnav_logs")],
+        [InlineKeyboardButton("📦 Arnav Orders", callback_data="arnav_orders")],
         back_row(),
     ]
     await update.message.reply_text(
@@ -578,6 +647,71 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif d == "keys": await show_keys(q, user)
         elif d == "funds": await funds(q)
         elif d == "support": await edit_or_reply(q, f"📞 Support: {SUPPORT}", kb([back_row()]))
+        elif d.startswith("keymanage:"):
+            order_id=int(d.split(":")[1])
+            own=sb_get("orders", {"id":f"eq.{order_id}","telegram_id":f"eq.{user.id}","select":"license_key,status","limit":"1"})
+            if not own or own[0].get("status") != "success" or not own[0].get("license_key"):
+                await edit_or_reply(q,"Key/order available nahi hai.",kb([back_row("keys")]))
+            else:
+                key=own[0]["license_key"]
+                options=await asyncio.to_thread(arnav_reset_options,key)
+                products=options.get("products",[])
+                context.user_data["manage_key"]=key
+                if not products:
+                    await edit_or_reply(q,"Is key ke liye reset service available nahi hai.",kb([back_row("keys")]))
+                else:
+                    rows=[]
+                    for item in products:
+                        api_id=str(item.get("id")); actions=item.get("actions",[])
+                        context.user_data.setdefault("reset_products",{})[api_id]=item
+                        for act in actions:
+                            rows.append([InlineKeyboardButton(f"{item.get('name',api_id)} — {act.upper()}",callback_data=f"keyact:{api_id}:{act}")])
+                    rows.append(back_row("keys"))
+                    await edit_or_reply(q,f"⚙️ KEY MANAGEMENT\nProduct: {options.get('product_name','-')}\nResets used today: {options.get('used_today',0)}/{options.get('limit',10)}\nAction choose karo:",kb(rows))
+        elif d.startswith("keyact:"):
+            _,api_id,act=d.split(":",2)
+            item=context.user_data.get("reset_products",{}).get(api_id,{})
+            if act not in item.get("actions",[]): raise ValueError("Unsupported key action")
+            if item.get("requires_password"):
+                context.user_data["action"]=f"keypassword:{api_id}:{act}"
+                await edit_or_reply(q,"Is key ka password bhejo:",kb([back_row("keys")]))
+            else:
+                result=await asyncio.to_thread(arnav_reset,context.user_data.get("manage_key"),api_id,act)
+                await edit_or_reply(q,f"✅ {result.get('message','Request complete')}\nUsed today: {result.get('used_today','-')} | Limit: {result.get('limit','-')}\n{json.dumps(result.get('details'),ensure_ascii=False) if act=='details' and result.get('details') else ''}",kb([back_row("keys")]))
+        elif d == "arnav_info":
+            if not is_admin(user): return
+            me,status=await asyncio.gather(asyncio.to_thread(arnav_me),asyncio.to_thread(arnav_status))
+            ann=status.get("announcement") or {}
+            await edit_or_reply(q,f"ARNAV ACCOUNT\nUser: {me.get('username','-')}\nBalance: {money(me.get('balance',0))} {me.get('currency','INR')}\nAPI enabled: {me.get('api_access_enabled')}\nMaintenance: {status.get('maintenance')}\nReason: {status.get('maintenance_reason') or '-'}\nAnnouncement: {ann.get('title','')} {ann.get('message','')}",kb([back_row("admin")]))
+        elif d == "arnav_transactions":
+            if not is_admin(user): return
+            data=await asyncio.to_thread(arnav_transactions); items=data.get("transactions",[])
+            text="ARNAV TRANSACTIONS\n\n"+("\n".join(f"{x.get('created_at')} | {x.get('type')} | {x.get('status')} | {money(x.get('amount_inr',0))} | {x.get('description','')}" for x in items[:20]) or "No transactions")
+            await edit_or_reply(q,text[:4000],kb([back_row("admin")]))
+        elif d == "arnav_logs":
+            if not is_admin(user): return
+            data=await asyncio.to_thread(arnav_logs,50); summary=data.get("summary",{}); logs=data.get("recent_logs",[])
+            text=f"ARNAV API LOGS\nTotal: {summary.get('total_calls')} | 24h: {summary.get('calls_24h')} | Success: {summary.get('success_rate_24h')}% | Avg ms: {summary.get('avg_latency_ms')}\n\n"+"\n".join(f"{x.get('method')} {x.get('endpoint')} => {x.get('status_code')} {x.get('error_detail') or ''}" for x in logs[:15])
+            await edit_or_reply(q,text[:4000],kb([back_row("admin")]))
+        elif d == "arnav_orders":
+            if not is_admin(user): return
+            data=await asyncio.to_thread(arnav_orders,"all",20,0); items=data.get("orders",[])
+            rows=[]
+            for x in items[:20]:
+                oid=x.get("order_id") or x.get("id")
+                rows.append([InlineKeyboardButton(f"{str(oid)[:18]} | {str(x.get('status',''))[:12]}",callback_data=f"arnav_order:{oid}")])
+            rows.append(back_row("admin"))
+            text="ARNAV ORDERS\nOrder select karo details/keys dekhne ke liye:"
+            await edit_or_reply(q,text,kb(rows))
+        elif d.startswith("arnav_order:"):
+            if not is_admin(user): return
+            oid=d.split(":",1)[1]
+            data=await asyncio.to_thread(arnav_order,oid)
+            body=data.get("order",data.get("data",data))
+            keys=body.get("keys",[]) if isinstance(body,dict) else []
+            key_text="\n".join(str(k.get("key") or k.get("license_key") or k) if isinstance(k,dict) else str(k) for k in keys)
+            text=f"ARNAV ORDER {oid}\nStatus: {body.get('status','-')}\nProduct: {body.get('product_name','-')}\nPlan: {body.get('plan','-')}\nAmount: {money(body.get('amount',0))}\n\nKEYS:\n{key_text or body.get('key_text') or 'No keys returned'}"
+            await edit_or_reply(q,text[:4000],kb([back_row("arnav_orders")]))
         elif d == "admin":
             if is_admin(user): await admin_panel(q)
         elif d.startswith("fundamt:"):
@@ -677,22 +811,32 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit_or_reply(q, "✅ Plan store se delete kar diya. Purane orders safe hain.", kb([back_row("admin_delete_plan")]))
         elif d == "admin_import":
             if not is_admin(user): return
-            remote = arnav_get_products()
+            remote = await asyncio.to_thread(arnav_products_cached, True)
             added = 0
             for p in remote:
                 pid = int(p.get("pid") or p.get("id") or 0)
                 name = p.get("product_name") or p.get("name") or "Product"
                 existing = sb_get("products", {"arnav_pid": f"eq.{pid}", "select": "id", "limit": "1"}) if pid else []
-                if not existing:
+                if existing:
+                    local_product_id=existing[0]["id"]
+                    sb_patch("products", {"id":f"eq.{local_product_id}"}, {"name":name,"active":True})
+                else:
                     newp = sb_post("products", {"arnav_pid": pid or None, "name": name,
                                                 "description": p.get("description", ""), "active": True})[0]
-                    for pl in p.get("durations", p.get("plans", [])):
-                        if isinstance(pl, dict):
-                            label = pl.get("plan") or pl.get("duration") or "Plan"
-                            price = pl.get("reseller_price", pl.get("price", 0))
-                            sb_post("plans", {"product_id": newp["id"], "plan_name": label,
-                                              "selling_price": float(price), "active": True})
+                    local_product_id=newp["id"]
                     added += 1
+                # Exact plan string from supplier is stored unchanged in plan_name.
+                for pl in p.get("durations", p.get("plans", [])):
+                    if not isinstance(pl, dict): continue
+                    label = pl.get("plan") or pl.get("duration")
+                    if not label: continue
+                    existing_plan=sb_get("plans", {"product_id":f"eq.{local_product_id}","plan_name":f"eq.{label}","select":"id,selling_price","limit":"1"})
+                    if existing_plan:
+                        sb_patch("plans", {"id":f"eq.{existing_plan[0]['id']}"}, {"active":True})
+                    else:
+                        price = pl.get("reseller_price", pl.get("price", 0))
+                        sb_post("plans", {"product_id": local_product_id, "plan_name": label,
+                                          "selling_price": float(price), "active": True})
             await edit_or_reply(q, f"✅ Import complete. New products: {added}\nPrices imported from reseller as starting prices. Edit selling prices before launch.", kb([back_row("admin")]))
         elif d == "admin_add":
             if not is_admin(user): return
@@ -750,6 +894,17 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action = context.user_data.get("action")
     if not action: return
     user = update.effective_user
+    if action.startswith("keypassword:"):
+        try:
+            _,api_id,act=action.split(":",2)
+            result=await asyncio.to_thread(arnav_reset,context.user_data.get("manage_key"),api_id,act,update.message.text.strip())
+            await update.message.reply_text(f"✅ {result.get('message','Request complete')}\nUsed today: {result.get('used_today','-')} | Limit: {result.get('limit','-')}")
+        except Exception as exc:
+            log.exception("Arnav key action failed")
+            await update.message.reply_text(f"❌ Key action failed: {str(exc)[:500]}")
+        finally:
+            context.user_data.pop("action",None)
+        return
     if action == "fundcustom":
         try:
             amount = Decimal(update.message.text.strip())
@@ -839,6 +994,16 @@ def main():
     missing = [k for k,v in {"BOT_TOKEN":BOT_TOKEN, "API_KEY":ARNAV_KEY, "FAMGATEWAY_API_KEY":FAM_KEY,
                              "SUPABASE_URL":SB_URL, "SUPABASE_KEY":SB_KEY}.items() if not v]
     if missing: raise RuntimeError("Missing Render environment variables: " + ", ".join(missing))
+    # Validate reseller credentials and pause startup if access is disabled/revoked.
+    try:
+        health=arnav_health()
+        me=arnav_me()
+        if not me.get("api_access_enabled", True):
+            raise RuntimeError("Arnav API access is disabled for this reseller account")
+        st=arnav_status()
+        log.info("Arnav API connected; reseller balance=%s; maintenance=%s", me.get("balance"), st.get("maintenance"))
+    except Exception as exc:
+        raise RuntimeError(f"Arnav API startup check failed: {exc}") from exc
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     app = Application.builder().token(BOT_TOKEN).build()
