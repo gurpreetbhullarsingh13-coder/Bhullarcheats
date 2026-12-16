@@ -5,7 +5,7 @@ from urllib.parse import quote
 import requests
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
+from telegram.error import TelegramError, BadRequest
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bhullarcheats")
@@ -75,12 +75,17 @@ def kb(rows):
 def back_row(target="home"):
     return [InlineKeyboardButton("⬅️ BACK", callback_data=target)]
 
-def edit_or_reply(q, text, markup=None):
+async def edit_or_reply(q, text, markup=None):
     try:
-        return q.edit_message_text(text, reply_markup=markup)
-    except Exception:
-        return q.message.reply_text(text, reply_markup=markup)
-
+        await q.edit_message_text(text, reply_markup=markup)
+    except BadRequest as e:
+        if "Message is not modified" in str(e):
+            return
+        if q.message:
+            await q.message.reply_text(text, reply_markup=markup)
+    except TelegramError:
+        if q.message:
+            await q.message.reply_text(text, reply_markup=markup)
 def main_keyboard(user):
     rows = [
         [InlineKeyboardButton("🛒 PRODUCTS", callback_data="products")],
@@ -1006,7 +1011,15 @@ def main():
         raise RuntimeError(f"Arnav API startup check failed: {exc}") from exc
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    app = Application.builder().token(BOT_TOKEN).build()
+   app = (
+    Application.builder()
+    .token(BOT_TOKEN)
+    .get_updates_read_timeout(30)
+    .get_updates_write_timeout(30)
+    .get_updates_connect_timeout(15)
+    .get_updates_pool_timeout(15)
+    .build()
+)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CallbackQueryHandler(buttons))
