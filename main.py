@@ -6,6 +6,14 @@ import requests
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import TelegramError, BadRequest
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("bhullarcheats")
@@ -1011,15 +1019,16 @@ def main():
         raise RuntimeError(f"Arnav API startup check failed: {exc}") from exc
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-   app = (
-    Application.builder()
-    .token(BOT_TOKEN)
-    .get_updates_read_timeout(30)
-    .get_updates_write_timeout(30)
-    .get_updates_connect_timeout(15)
-    .get_updates_pool_timeout(15)
-    .build()
-)
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .get_updates_read_timeout(30)
+        .get_updates_write_timeout(30)
+        .get_updates_connect_timeout(15)
+        .get_updates_pool_timeout(15)
+        .build()
+    )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CallbackQueryHandler(buttons))
