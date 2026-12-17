@@ -1003,6 +1003,17 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     finally:
         context.user_data.pop("action", None)
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    error = context.error
+    if error:
+        log.error(
+            "Unhandled Telegram exception",
+            exc_info=(type(error), error, error.__traceback__),
+        )
+    else:
+        log.error("Unhandled Telegram exception (no exception details)")
+
+
 def main():
     missing = [k for k,v in {"BOT_TOKEN":BOT_TOKEN, "RESELLER_API_KEY (or legacy API_KEY)":ARNAV_KEY, "FAMGATEWAY_API_KEY":FAM_KEY,
                              "SUPABASE_URL":SB_URL, "SUPABASE_KEY":SB_KEY}.items() if not v]
@@ -1029,6 +1040,7 @@ def main():
         .get_updates_pool_timeout(15)
         .build()
     )
+    app.add_error_handler(error_handler)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CallbackQueryHandler(buttons))
