@@ -278,10 +278,12 @@ async def show_products(q):
         await edit_or_reply(q, "❌ Products load nahi hue. Admin Arnav API aur Supabase check kare.", kb([back_row()]))
 
 async def show_product(q, pid):
-    p = sb_get("products", {"id": f"eq.{pid}", "active": "eq.true", "select": "*", "limit": "1"})
-    if not p:
+    products = sb_get("products", {"id": f"eq.{pid}", "active": "eq.true", "select": "*", "limit": "1"})
+    if not products:
         await edit_or_reply(q, "Product nahi mila.", kb([back_row("products")]))
         return
+    # Supabase REST returns a list of rows, even when limit=1.
+    p = products[0]
     plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*", "order": "id.asc"})
     rows = [[InlineKeyboardButton(f"🛍️ {x['plan_name']} — {money(x['selling_price'])}", callback_data=f"buy:{pid}:{x['id']}")] for x in plans]
     rows.append(back_row("products"))
@@ -648,8 +650,15 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
-    await q.answer()
     d, user = q.data, q.from_user
+    # Old Telegram callback queries can expire; ignore them safely.
+    try:
+        await q.answer()
+    except BadRequest as exc:
+        if "Query is too old" in str(exc) or "query id is invalid" in str(exc):
+            log.info("Ignoring expired callback query: %s", d)
+            return
+        raise
     try:
         if d == "home":
             await edit_or_reply(q, "🔥 BHULLARCHEATS MENU", main_keyboard(user))
@@ -1004,14 +1013,7 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("action", None)
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    error = context.error
-    if error:
-        log.error(
-            "Unhandled Telegram exception",
-            exc_info=(type(error), error, error.__traceback__),
-        )
-    else:
-        log.error("Unhandled Telegram exception (no exception details)")
+    log.exception("Unhandled Telegram exception", exc_info=context.error)
 
 
 def main():
@@ -1040,11 +1042,11 @@ def main():
         .get_updates_pool_timeout(15)
         .build()
     )
-    app.add_error_handler(error_handler)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_messages))
+    app.add_error_handler(error_handler)
     log.info("Bhullarcheats started; webhook path /famgateway-webhook")
     app.run_polling()
 
