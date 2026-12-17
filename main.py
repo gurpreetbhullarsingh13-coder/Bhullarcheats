@@ -970,7 +970,34 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if not is_admin(user):
         context.user_data.pop("action", None); return
-    msg = update.message.text.strip()
+    msg = (update.message.text or "").strip()
+    import re
+
+    def split_admin_pair(value, *, allow_reason=False):
+        """Accept pipe, slash, dash, colon, comma, or plain-space separated input."""
+        value = (value or "").strip()
+        # Prefer an explicit separator. Split only once so an optional reason is preserved.
+        chunks = re.split(r"\s*[|｜¦│/\-–—,:;=]\s*", value, maxsplit=2)
+        if len(chunks) < 2:
+            # Also accept: identifier amount [reason] / plan name amount.
+            m = re.match(r"^(.+?)\s+₹?([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?:\s+(.*))?$", value)
+            if m:
+                chunks = [m.group(1).strip(), m.group(2).strip()]
+                if allow_reason and m.group(3):
+                    chunks.append(m.group(3).strip())
+        if len(chunks) < 2:
+            raise ValueError("Details samajh nahi aaye. Example: 8967705774 | 50")
+        return [x.strip() for x in chunks]
+
+    def parse_amount(value, label="amount"):
+        try:
+            amount = Decimal(str(value).replace("₹", "").replace(",", "").strip())
+        except (InvalidOperation, ValueError):
+            raise ValueError(f"{label} valid number honi chahiye.")
+        if not amount.is_finite() or amount <= 0 or amount != amount.quantize(Decimal("0.01")):
+            raise ValueError(f"{label} 0 se zyada valid amount honi chahiye.")
+        return amount
+
     try:
         if action.startswith("editname:"):
             pid = int(action.split(":")[1])
@@ -985,20 +1012,17 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"✅ New panel added: {parts[0]}\nAb Admin Panel > Add Plan se plans aur price add karo.")
         elif action.startswith("addplan:"):
             pid = int(action.split(":")[1])
-            parts = [x.strip() for x in msg.split("|", 1)]
-            if len(parts) != 2 or not parts[0]: raise ValueError("Use Plan Name | Selling Price")
-            amount_text = parts[1].replace("₹", "").replace(",", "").strip()
-            amount = Decimal(amount_text)
-            if amount <= 0 or amount != amount.quantize(Decimal("0.01")): raise ValueError("Invalid price")
+            parts = split_admin_pair(msg)
+            if len(parts) < 2 or not parts[0]: raise ValueError("Use Plan Name | Selling Price")
+            amount = parse_amount(parts[1], "Selling price")
             sb_post("plans", {"product_id": pid, "plan_name": parts[0], "selling_price": float(amount), "active": True})
             await update.message.reply_text(f"✅ Plan added: {parts[0]} — {money(amount)}")
         elif action in ("admin_wallet_add", "admin_wallet_deduct"):
-            parts = [x.strip() for x in msg.split("|", 2)]
-            if len(parts) < 2: raise ValueError("Expected telegram_id | amount")
-            target_id = int(parts[0])
-            amount = Decimal(parts[1])
-            reason = parts[2] if len(parts) == 3 and parts[2] else "Admin adjustment"
-            if amount <= 0 or amount != amount.quantize(Decimal("0.01")): raise ValueError("Invalid amount")
+            parts = split_admin_pair(msg, allow_reason=True)
+            target_id = int(re.sub(r"\D", "", parts[0]))
+            if target_id <= 0: raise ValueError("Valid Telegram ID bhejo.")
+            amount = parse_amount(parts[1], "Amount")
+            reason = parts[2] if len(parts) >= 3 and parts[2] else "Admin adjustment"
             # The DB RPC performs the balance change and ledger insert in one transaction.
             rpc = requests.post(f"{SB_URL}/rest/v1/rpc/admin_adjust_wallet",
                 headers=sb_headers("return=minimal"),
@@ -1025,7 +1049,7 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             def clean_plan_name(value):
                 # Ignore case, repeated spaces, and a display-price suffix such as " - ₹35".
                 value = str(value or "").strip()
-                value = re.sub(r"\\s*[-–—]\\s*₹?\\s*\\d+(?:[.,]\\d+)?\\s*$", "", value)
+                value = re.sub(r"\s*[-–—]\s*₹?\s*\d+(?:[.,]\d+)?\s*$", "", value)
                 return " ".join(value.casefold().split())
 
             by_name = {}
@@ -1039,9 +1063,12 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 line = line.strip()
                 if not line:
                     continue
-                if "|" not in line:
-                    raise ValueError("Har line ka format Plan Name | New Price hona chahiye. Example: 1 Day | 65")
-                name, price_text = [part.strip() for part in line.split("|", 1)]
+                # Accept Plan Name | 75, Plan Name - 75, Plan Name: 75,
+                # Plan Name / 75, and Plan Name 75. Match the final numeric price.
+                match = re.match(r"^(.+?)\s*(?:[|｜¦│/:=,;–—-]\s*|\s+)₹?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*$", line)
+                if not match:
+                    raise ValueError("Har line mein plan name aur new price likho. Example: 1 Day - 65")
+                name, price_text = match.group(1).strip(), match.group(2).strip()
                 key = clean_plan_name(name)
                 if not key:
                     raise ValueError("Plan name khaali hai. Format: Plan Name | New Price")
@@ -1054,11 +1081,9 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if plan_id in submitted:
                     raise ValueError(f"Duplicate plan: {name}")
                 try:
-                    amount = Decimal(price_text.replace("₹", "").replace(",", "").strip())
-                except (InvalidOperation, ValueError):
-                    raise ValueError(f"{name} ki price valid number honi chahiye. Example: {name} | 65")
-                if not amount.is_finite() or amount <= 0 or amount != amount.quantize(Decimal("0.01")):
-                    raise ValueError(f"{name} ki price 0 se zyada valid amount honi chahiye.")
+                    amount = parse_amount(price_text, f"{name} ki price")
+                except (InvalidOperation, ValueError) as exc:
+                    raise ValueError(f"{name} ki price valid number honi chahiye. Example: {name} - 65") from exc
                 submitted[plan_id] = (name, amount)
 
             if not submitted:
