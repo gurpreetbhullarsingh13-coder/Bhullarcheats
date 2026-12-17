@@ -828,7 +828,8 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Neeche sabhi plans ki prices ek saath edit karke EK message mein bhejo.\n"
                 "Format: Plan Name | New Price\n\n"
                 f"{template}\n\n"
-                "Har active plan ki line dena zaroori hai. Example: 1 Day | 99"
+                "Sirf jis plan ki price badalni hai uski line bhejo; baaki plans same rahenge. "
+                "Saare plans bhi ek saath update kar sakte ho. Example: 1 Day | 99"
             )
             await edit_or_reply(q, prompt, kb([back_row(f"editplans:{pid}")]))
         elif d == "admin_delete_plan":
@@ -1019,31 +1020,58 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif action.startswith("bulkprices:"):
             pid = int(action.split(":")[1])
             plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "id,plan_name,selling_price", "order": "id.asc"})
-            by_name = {str(x["plan_name"]).strip().casefold(): x for x in plans}
+            import re
+
+            def clean_plan_name(value):
+                # Ignore case, repeated spaces, and a display-price suffix such as " - ₹35".
+                value = str(value or "").strip()
+                value = re.sub(r"\\s*[-–—]\\s*₹?\\s*\\d+(?:[.,]\\d+)?\\s*$", "", value)
+                return " ".join(value.casefold().split())
+
+            by_name = {}
+            for plan in plans:
+                full_name = clean_plan_name(plan.get("plan_name"))
+                if full_name:
+                    by_name.setdefault(full_name, []).append(plan)
+
             submitted = {}
             for line in msg.splitlines():
-                if not line.strip():
+                line = line.strip()
+                if not line:
                     continue
                 if "|" not in line:
-                    raise ValueError("Har line ka format Plan Name | Price hona chahiye")
+                    raise ValueError("Har line ka format Plan Name | New Price hona chahiye. Example: 1 Day | 65")
                 name, price_text = [part.strip() for part in line.split("|", 1)]
-                key = name.casefold()
-                if key not in by_name:
-                    raise ValueError(f"Unknown plan: {name}")
-                if key in submitted:
+                key = clean_plan_name(name)
+                if not key:
+                    raise ValueError("Plan name khaali hai. Format: Plan Name | New Price")
+                matches = by_name.get(key, [])
+                if not matches:
+                    raise ValueError(f"Unknown plan: {name}. Bot ke diye hue plan name ko use karo.")
+                if len(matches) > 1:
+                    raise ValueError(f"Plan name duplicate/ambiguous hai: {name}. Exact full plan name bhejo.")
+                plan_id = matches[0]["id"]
+                if plan_id in submitted:
                     raise ValueError(f"Duplicate plan: {name}")
-                amount = Decimal(price_text.replace("₹", "").replace(",", "").strip())
-                if amount <= 0 or amount != amount.quantize(Decimal("0.01")):
-                    raise ValueError(f"Invalid price for {name}")
-                submitted[key] = amount
-            missing = [str(x["plan_name"]) for x in plans if str(x["plan_name"]).strip().casefold() not in submitted]
-            if missing:
-                raise ValueError("Missing plans: " + ", ".join(missing[:15]))
-            # Validate every line before making any database change.
-            for key, amount in submitted.items():
-                plan_id = by_name[key]["id"]
+                try:
+                    amount = Decimal(price_text.replace("₹", "").replace(",", "").strip())
+                except (InvalidOperation, ValueError):
+                    raise ValueError(f"{name} ki price valid number honi chahiye. Example: {name} | 65")
+                if not amount.is_finite() or amount <= 0 or amount != amount.quantize(Decimal("0.01")):
+                    raise ValueError(f"{name} ki price 0 se zyada valid amount honi chahiye.")
+                submitted[plan_id] = (name, amount)
+
+            if not submitted:
+                raise ValueError("Koi price nahi mili. Example: 1 Day | 65")
+
+            # Only submitted plans are changed; omitted plans keep their current prices.
+            # All input is validated before making any database change.
+            for plan_id, (name, amount) in submitted.items():
                 sb_patch("plans", {"id": f"eq.{plan_id}"}, {"selling_price": float(amount)})
-            await update.message.reply_text(f"✅ All {len(submitted)} plan prices updated successfully for this panel.")
+            await update.message.reply_text(
+                f"✅ {len(submitted)} plan price(s) successfully update ho gayi. "
+                "Baaki plans ki prices same rahengi."
+            )
         elif action.startswith("setprice:"):
             plan_id = int(action.split(":")[1])
             amount = Decimal(msg.replace("₹", "").replace(",", "").strip())
@@ -1052,9 +1080,12 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"✅ Selling price updated: {money(amount)}")
         else:
             await update.message.reply_text("Unknown admin action.")
-    except Exception:
+    except Exception as exc:
         log.exception("Admin text action failed")
-        await update.message.reply_text("❌ Format/DB error. Koi change confirm nahi hua.")
+        if isinstance(exc, ValueError):
+            await update.message.reply_text(f"❌ {exc}")
+        else:
+            await update.message.reply_text("❌ Database/server error. Koi change confirm nahi hua. Render logs check karo.")
     finally:
         context.user_data.pop("action", None)
 
