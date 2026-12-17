@@ -811,8 +811,26 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pid = int(d.split(":")[1])
             plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*", "order": "id.asc"})
             rows = [[InlineKeyboardButton(f"{x['plan_name'][:28]} — {money(x['selling_price'])}", callback_data=f"setprice:{x['id']}")] for x in plans]
+            rows.insert(0, [InlineKeyboardButton("📝 MANAGE ALL PRICES (ONE MESSAGE)", callback_data=f"bulkprices:{pid}")])
             rows.append(back_row("admin_edit_plan"))
-            await edit_or_reply(q, "Plan select karo. Yahan aapki customer selling price dikhegi:", kb(rows))
+            await edit_or_reply(q, "Plan select karo ya ek hi message mein is panel ke sabhi prices update karo:", kb(rows))
+        elif d.startswith("bulkprices:"):
+            if not is_admin(user): return
+            pid = int(d.split(":")[1])
+            plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "id,plan_name,selling_price", "order": "id.asc"})
+            if not plans:
+                await edit_or_reply(q, "Is panel mein active plans nahi hain.", kb([back_row(f"editplans:{pid}")]))
+                return
+            context.user_data["action"] = f"bulkprices:{pid}"
+            template = "\n".join(f"{x['plan_name']} | {x['selling_price']}" for x in plans)
+            prompt = (
+                "📝 MANAGE ALL PRICES\n\n"
+                "Neeche sabhi plans ki prices ek saath edit karke EK message mein bhejo.\n"
+                "Format: Plan Name | New Price\n\n"
+                f"{template}\n\n"
+                "Har active plan ki line dena zaroori hai. Example: 1 Day | 99"
+            )
+            await edit_or_reply(q, prompt, kb([back_row(f"editplans:{pid}")]))
         elif d == "admin_delete_plan":
             if not is_admin(user): return
             products = sb_get("products", {"select": "id,name", "active": "eq.true", "order": "id.asc", "limit": "200"})
@@ -998,6 +1016,34 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             p = sb_post("products", {"name": name, "arnav_pid": pid, "description": "", "active": True})[0]
             sb_post("plans", {"product_id": p["id"], "plan_name": plan, "selling_price": float(amount), "active": True})
             await update.message.reply_text(f"✅ Added {name} — {plan} {money(amount)}")
+        elif action.startswith("bulkprices:"):
+            pid = int(action.split(":")[1])
+            plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "id,plan_name,selling_price", "order": "id.asc"})
+            by_name = {str(x["plan_name"]).strip().casefold(): x for x in plans}
+            submitted = {}
+            for line in msg.splitlines():
+                if not line.strip():
+                    continue
+                if "|" not in line:
+                    raise ValueError("Har line ka format Plan Name | Price hona chahiye")
+                name, price_text = [part.strip() for part in line.split("|", 1)]
+                key = name.casefold()
+                if key not in by_name:
+                    raise ValueError(f"Unknown plan: {name}")
+                if key in submitted:
+                    raise ValueError(f"Duplicate plan: {name}")
+                amount = Decimal(price_text.replace("₹", "").replace(",", "").strip())
+                if amount <= 0 or amount != amount.quantize(Decimal("0.01")):
+                    raise ValueError(f"Invalid price for {name}")
+                submitted[key] = amount
+            missing = [str(x["plan_name"]) for x in plans if str(x["plan_name"]).strip().casefold() not in submitted]
+            if missing:
+                raise ValueError("Missing plans: " + ", ".join(missing[:15]))
+            # Validate every line before making any database change.
+            for key, amount in submitted.items():
+                plan_id = by_name[key]["id"]
+                sb_patch("plans", {"id": f"eq.{plan_id}"}, {"selling_price": float(amount)})
+            await update.message.reply_text(f"✅ All {len(submitted)} plan prices updated successfully for this panel.")
         elif action.startswith("setprice:"):
             plan_id = int(action.split(":")[1])
             amount = Decimal(msg.replace("₹", "").replace(",", "").strip())
