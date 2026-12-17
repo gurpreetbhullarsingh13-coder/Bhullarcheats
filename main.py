@@ -193,41 +193,108 @@ def verify_fam_order(order_id):
     r.raise_for_status()
     return r.json()
 
+def _fam_verified_fields(response):
+    """Normalize the documented FamGateway verify response and nested variants."""
+    if not isinstance(response, dict):
+        raise ValueError("FamGateway verification returned invalid JSON")
+    body = response.get("data")
+    if not isinstance(body, dict):
+        body = response.get("order")
+    if not isinstance(body, dict):
+        body = response
+    status = str(body.get("payment_status") or body.get("status") or
+                 response.get("payment_status") or response.get("status") or "").strip().lower()
+    # Some API versions wrap the transaction details one level deeper.
+    details = body.get("transaction") or body.get("payment")
+    if isinstance(details, dict):
+        for key in ("utr", "transaction_id", "amount", "payable_amount"):
+            if not body.get(key) and details.get(key) is not None:
+                body[key] = details[key]
+    utr = str(body.get("utr") or body.get("bank_utr") or body.get("reference_number") or
+              response.get("utr") or "").strip()
+    txn = str(body.get("transaction_id") or body.get("txn_id") or
+              response.get("transaction_id") or response.get("txn_id") or "").strip()
+    amount_value = body.get("amount") or body.get("payable_amount") or response.get("amount")
+    if amount_value is None:
+        raise ValueError("FamGateway verification did not include amount")
+    amount = Decimal(str(amount_value))
+    if status not in ("success", "paid", "completed"):
+        raise ValueError(f"FamGateway order is not paid (status={status or 'missing'})")
+    if not utr:
+        raise ValueError("FamGateway verified payment has no UTR")
+    return amount, utr, txn
+
+
+def credit_verified_fam_payment(order_id, event=None):
+    """Verify with gateway, then atomically credit wallet through Supabase RPC."""
+    order_id = str(order_id or "").strip()
+    if not order_id:
+        raise ValueError("Missing FamGateway order_id")
+    verified = verify_fam_order(order_id)
+    amount, utr, txn = _fam_verified_fields(verified)
+    rows = sb_get("payments", {"gateway_order_id": f"eq.{order_id}",
+                                "select": "gateway_order_id,telegram_id,amount,status,credited,utr",
+                                "limit": "1"})
+    if not rows:
+        raise ValueError(f"Payment order {order_id} not found in Supabase")
+    payment = rows[0]
+    if payment.get("credited"):
+        log.info("Payment already credited; ignoring duplicate order %s", order_id)
+        return "already_credited"
+    expected_amount = Decimal(str(payment["amount"]))
+    if expected_amount != amount:
+        raise ValueError(f"Amount mismatch for {order_id}: database={expected_amount}, gateway={amount}")
+
+    # One database transaction locks the payment row, checks duplicate UTR, and updates wallet.
+    payload = {"p_order_id": order_id, "p_telegram_id": int(payment["telegram_id"]),
+               "p_amount": float(amount), "p_utr": utr}
+    r = requests.post(f"{SB_URL}/rest/v1/rpc/credit_wallet",
+                      headers=sb_headers("return=minimal"), json=payload, timeout=20)
+    r.raise_for_status()
+    # Save the gateway's separate transaction reference for the admin payment list.
+    if txn:
+        sb_patch("payments", {"gateway_order_id": f"eq.{order_id}"}, {"transaction_id": txn})
+    log.info("Wallet credited for FamGateway order %s; amount=%s", order_id, amount)
+    return "credited"
+
+
 def handle_webhook(raw, signature):
-    expected = hmac.new(FAM_WEBHOOK_SECRET.encode(), raw, hashlib.sha256).hexdigest()
-    if not signature or not hmac.compare_digest(expected, signature):
+    # FamGateway signs the exact raw JSON bytes using HMAC-SHA256.
+    secret = FAM_WEBHOOK_SECRET or FAM_KEY
+    if not secret:
+        raise RuntimeError("FAMGATEWAY_WEBHOOK_SECRET / FAMGATEWAY_API_KEY missing")
+    expected = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    supplied = (signature or "").strip()
+    if not supplied or not hmac.compare_digest(expected, supplied):
         raise PermissionError("Invalid FamGateway signature")
     event = json.loads(raw.decode("utf-8"))
-    if event.get("event") != "payment.success" and event.get("status") != "success":
+    if not isinstance(event, dict):
+        raise ValueError("Invalid webhook payload")
+    if event.get("event") != "payment.success" and str(event.get("status", "")).lower() != "success":
+        log.info("Ignoring non-success FamGateway event")
         return
-    order_id = str(event.get("order_id", ""))
-    if not order_id:
-        raise ValueError("Missing order_id")
-    # Independently verify the order with FamGateway before crediting wallet.
-    verified = verify_fam_order(order_id)
-    body = verified.get("data", verified)
-    status = str(body.get("payment_status") or body.get("status") or verified.get("payment_status") or "").lower()
-    utr = str(body.get("utr") or event.get("utr") or "")
-    amount = Decimal(str(body.get("amount") or body.get("payable_amount") or event.get("amount")))
-    if status not in ("success", "paid", "completed"):
-        raise ValueError("Gateway verification is not successful")
-    if not utr:
-        raise ValueError("Verified payment has no UTR")
-    rows = sb_get("payments", {"gateway_order_id": f"eq.{order_id}", "select": "*", "limit": "1"})
-    if not rows:
-        raise ValueError("Payment order not found in local database")
-    p = rows[0]
-    if Decimal(str(p["amount"])) != amount:
-        raise ValueError("Payment amount mismatch")
-    # Mark success, then call atomic 4-argument SQL RPC. A duplicate UTR is rejected by DB.
-    sb_patch("payments", {"gateway_order_id": f"eq.{order_id}", "credited": "eq.false"},
-             {"status": "success", "transaction_id": str(body.get("transaction_id") or event.get("transaction_id") or "")})
-    r = requests.post(f"{SB_URL}/rest/v1/rpc/credit_wallet",
-        headers=sb_headers("return=minimal"),
-        json={"p_order_id": order_id, "p_telegram_id": int(p["telegram_id"]),
-              "p_amount": float(amount), "p_utr": utr}, timeout=20)
-    r.raise_for_status()
-    log.info("FamGateway webhook processed for order %s", order_id)
+    credit_verified_fam_payment(event.get("order_id"), event)
+
+
+def recover_pending_fam_payments(limit=50):
+    """Admin-only reconciliation: verify old pending rows directly with FamGateway."""
+    rows = sb_get("payments", {"select": "gateway_order_id,telegram_id,amount,status,credited,utr",
+                                "credited": "eq.false", "status": "eq.pending",
+                                "order": "id.asc", "limit": str(limit)})
+    credited, already, failed = [], [], []
+    for payment in rows:
+        oid = str(payment.get("gateway_order_id") or "")
+        if not oid:
+            failed.append("missing order id")
+            continue
+        try:
+            result = credit_verified_fam_payment(oid)
+            if result == "credited": credited.append(oid)
+            else: already.append(oid)
+        except Exception as exc:
+            log.warning("Pending payment reconciliation failed for %s: %s", oid, exc)
+            failed.append(f"{oid}: {str(exc)[:100]}")
+    return len(rows), credited, already, failed
 
 # ---------- HTTP server ----------
 class Handler(BaseHTTPRequestHandler):
@@ -368,6 +435,7 @@ async def admin_panel(q):
         [InlineKeyboardButton("➕ Add Wallet Balance", callback_data="admin_wallet_add")],
         [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
         [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
+        [InlineKeyboardButton("♻️ Recover Paid Payments", callback_data="admin_recover_payments")],
         [InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
         [InlineKeyboardButton("📊 Arnav Account / Status", callback_data="arnav_info")],
         [InlineKeyboardButton("🧾 Arnav Transactions", callback_data="arnav_transactions")],
@@ -635,6 +703,7 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("➕ Add Wallet Balance", callback_data="admin_wallet_add")],
         [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
         [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
+        [InlineKeyboardButton("♻️ Recover Paid Payments", callback_data="admin_recover_payments")],
         [InlineKeyboardButton("📦 Orders", callback_data="admin_orders")],
         [InlineKeyboardButton("📊 Arnav Account / Status", callback_data="arnav_info")],
         [InlineKeyboardButton("🧾 Arnav Transactions", callback_data="arnav_transactions")],
@@ -918,6 +987,16 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not is_admin(user): return
             rows = sb_get("payments", {"select": "gateway_order_id,telegram_id,amount,status,credited,utr,transaction_id", "order": "id.desc", "limit": "20"})
             await edit_or_reply(q, "💳 PAYMENTS\n" + ("\n\n".join(f"Order: {x['gateway_order_id']}\nUser: {x['telegram_id']} | {money(x['amount'])}\nStatus: {x['status']} | credited={x['credited']}\nUTR: {x.get('utr') or x.get('transaction_id') or '-'}" for x in rows) if rows else "No payments"), kb([back_row("admin")]))
+        elif d == "admin_recover_payments":
+            if not is_admin(user): return
+            await edit_or_reply(q, "⏳ FamGateway se purane pending payments verify kar raha hoon…", kb([back_row("admin")]))
+            total, credited, already, failed = await asyncio.to_thread(recover_pending_fam_payments, 50)
+            report = (f"♻️ PAYMENT RECOVERY DONE\nChecked: {total}\nNew wallet credits: {len(credited)}\nAlready credited: {len(already)}\nNot verified / errors: {len(failed)}")
+            if credited:
+                report += "\n\nCredited orders:\n" + "\n".join(credited[:15])
+            if failed:
+                report += "\n\nNeeds manual gateway check:\n" + "\n".join(failed[:10])
+            await edit_or_reply(q, report[:3900], kb([back_row("admin")]))
         elif d == "admin_orders":
             if not is_admin(user): return
             rows = sb_get("orders", {"select": "id,telegram_id,amount,status", "order": "id.desc", "limit": "20"})
