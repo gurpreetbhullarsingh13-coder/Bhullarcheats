@@ -28,7 +28,7 @@ ADMIN_ID = 8967705774
 BASE = "https://arnavreseller.shop/api/v1/reseller"
 FAM_BASE = "https://famgateway.in/api"
 PORT = int(os.getenv("PORT", "10000"))
-SUPPORT = os.getenv("SUPPORT_CONTACT", "https://t.me/BhullarcheatSupport")
+SUPPORT = os.getenv("SUPPORT_CONTACT", "Contact Admin")
 
 # Small in-process cache: supplier catalog for 3 minutes, maintenance state for 20 seconds.
 _arnav_cache_lock = threading.Lock()
@@ -95,7 +95,7 @@ def load_bot_settings():
             return rows[0]["settings"]
     except Exception:
         log.exception("Could not load bot_settings; using safe defaults")
-    return {"support_url": SUPPORT, "support_text": "Customer support ke liye neeche button dabayein.", "custom_commands": {}}
+    return {"support_url": "", "support_text": SUPPORT, "custom_commands": {}}
 
 def save_bot_settings(settings):
     rows = sb_get("bot_settings", {"id": "eq.1", "select": "id", "limit": "1"})
@@ -304,10 +304,10 @@ def handle_webhook(raw, signature):
 
 
 def recover_pending_fam_payments(limit=50):
-    """Admin-only reconciliation: verify old pending rows directly with FamGateway."""
+    """Verify recent pending payments directly with FamGateway and credit paid orders."""
     rows = sb_get("payments", {"select": "gateway_order_id,telegram_id,amount,status,credited,utr",
                                 "credited": "eq.false", "status": "eq.pending",
-                                "order": "id.asc", "limit": str(limit)})
+                                "order": "id.desc", "limit": str(limit)})
     credited, already, failed = [], [], []
     for payment in rows:
         oid = str(payment.get("gateway_order_id") or "")
@@ -316,12 +316,37 @@ def recover_pending_fam_payments(limit=50):
             continue
         try:
             result = credit_verified_fam_payment(oid)
-            if result == "credited": credited.append(oid)
-            else: already.append(oid)
+            if result == "credited":
+                credited.append(oid)
+            else:
+                already.append(oid)
         except Exception as exc:
             log.warning("Pending payment reconciliation failed for %s: %s", oid, exc)
             failed.append(f"{oid}: {str(exc)[:100]}")
     return len(rows), credited, already, failed
+
+
+# ---------- Automatic FamGateway payment checker ----------
+_auto_payment_lock = threading.Lock()
+
+
+def automatic_payment_checker():
+    """Background fallback for missed/early FamGateway webhooks."""
+    log.info("Automatic FamGateway payment checker started")
+    while True:
+        if _auto_payment_lock.acquire(blocking=False):
+            try:
+                total, credited, already, failed = recover_pending_fam_payments(50)
+                if credited:
+                    log.info("AUTOMATIC WALLET CREDITS: %s", ", ".join(credited))
+                if failed:
+                    log.warning("Automatic payment checks failed: %s", failed[:10])
+            except Exception:
+                log.exception("Automatic FamGateway checker error")
+            finally:
+                _auto_payment_lock.release()
+        time.sleep(30)
+
 
 # ---------- HTTP server ----------
 class Handler(BaseHTTPRequestHandler):
@@ -831,7 +856,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif d == "funds": await funds(q)
         elif d == "support":
             settings = await asyncio.to_thread(load_bot_settings)
-            support_url = str(settings.get("support_url") or SUPPORT).strip()
+            support_url = str(settings.get("support_url") or "").strip()
             support_text = str(settings.get("support_text") or SUPPORT)
             rows = ([[InlineKeyboardButton("💬 CHAT WITH SUPPORT", url=support_url)]] if support_url else [])
             rows.append(back_row())
@@ -1338,12 +1363,8 @@ async def set_support_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     settings = await asyncio.to_thread(load_bot_settings)
     settings["support_url"] = url
     settings["support_text"] = "Customer support ke liye neeche button dabayein."
-    try:
-        await asyncio.to_thread(save_bot_settings, settings)
-        await update.message.reply_text("✅ Support link update ho gaya.")
-    except Exception:
-        log.exception("Could not save support link; using configured default support URL")
-        await update.message.reply_text("⚠️ Database mein save nahi hua, lekin configured support link SUPPORT button par available rahega.")
+    await asyncio.to_thread(save_bot_settings, settings)
+    await update.message.reply_text("✅ Support link update ho gaya.")
 
 async def add_custom_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user):
@@ -1418,6 +1439,14 @@ def main():
         raise RuntimeError(f"Arnav API startup check failed: {exc}") from exc
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    # Keep checking pending payments in the background in case a webhook is missed
+    # or arrives before the payment row has been saved to Supabase.
+    threading.Thread(
+        target=automatic_payment_checker,
+        daemon=True,
+        name="FamGateway-Auto-Checker",
+    ).start()
 
     app = (
         Application.builder()
