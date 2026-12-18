@@ -193,11 +193,16 @@ def arnav_reset(key, api_id, action, password=None):
     if password is not None: body["password"]=password
     return arnav_request("POST", "/keys/reset", json=body, timeout=90)
 
-def sync_arnav_catalog(remote=None):
-    """Sync supplier products/plans into Supabase without overwriting admin selling prices.
+def _plan_key(value):
+    """Normalize supplier plan labels so case/extra spaces cannot create duplicates."""
+    return " ".join(str(value or "").strip().casefold().split())
 
-    Existing matching plans keep their selling_price. New plans are created at the
-    supplier price as a starting value and should be reviewed by the admin.
+
+def sync_arnav_catalog(remote=None):
+    """Sync Arnav catalog idempotently; preserve every existing admin selling price.
+
+    Same plan labels (case/spacing-insensitive) are stored only once per product.
+    Supplier price is refreshed separately in supplier_price.
     """
     if remote is None:
         remote = arnav_products_cached(True)
@@ -206,6 +211,7 @@ def sync_arnav_catalog(remote=None):
 
     added_products = 0
     synced_plans = 0
+    removed_duplicate_plans = 0
     for item in remote:
         if not isinstance(item, dict):
             continue
@@ -226,26 +232,55 @@ def sync_arnav_catalog(remote=None):
             added_products += 1
 
         remote_plans = item.get("durations") or item.get("plans") or []
-        labels = set()
-        for remote_plan in remote_plans:
-            if not isinstance(remote_plan, dict):
+        # Collapse duplicate supplier entries before touching the database.
+        unique_remote = {}
+        for rp in remote_plans:
+            if not isinstance(rp, dict):
                 continue
-            label = remote_plan.get("plan") or remote_plan.get("duration")
-            if not label:
+            label = str(rp.get("plan") or rp.get("duration") or "").strip()
+            key = _plan_key(label)
+            if not key:
                 continue
-            label = str(label).strip()
-            if not label:
-                continue
-            labels.add(label)
-            found = sb_get("plans", {
-                "product_id": f"eq.{local_id}", "plan_name": f"eq.{label}",
-                "select": "id,active,selling_price,supplier_price", "limit": "1"
-            })
-            supplier_price = remote_plan.get("reseller_price", remote_plan.get("price", 0))
-            supplier_price = float(supplier_price or 0)
-            if found:
-                patch_data = {"active": True, "supplier_price": supplier_price}
-                sb_patch("plans", {"id": f"eq.{found[0]['id']}"}, patch_data)
+            unique_remote.setdefault(key, (label, rp))
+
+        # Group local rows by normalized label. If duplicate rows exist, prefer the
+        # row whose selling_price differs from its last known supplier_price: that
+        # is the strongest available signal that an admin manually set its price.
+        all_local = sb_get("plans", {
+            "product_id": f"eq.{local_id}",
+            "select": "id,plan_name,active,selling_price,supplier_price",
+            "order": "id.asc", "limit": "1000"
+        })
+        local_groups = {}
+        for row in all_local:
+            key = _plan_key(row.get("plan_name"))
+            if key:
+                local_groups.setdefault(key, []).append(row)
+
+        keep_by_key = {}
+        for key, (label, remote_plan) in unique_remote.items():
+            rows = local_groups.get(key, [])
+            supplier_price = float(remote_plan.get("reseller_price", remote_plan.get("price", 0)) or 0)
+            if rows:
+                def admin_price_score(row):
+                    try:
+                        sell = float(row.get("selling_price") or 0)
+                        old_api = float(row.get("supplier_price") or 0)
+                        # Prioritize a non-zero price that is distinct from API cost.
+                        manual = sell > 0 and (old_api <= 0 or abs(sell - old_api) > 0.000001)
+                        return (1 if manual else 0, 1 if row.get("active") else 0, -int(row.get("id") or 0))
+                    except Exception:
+                        return (0, 0, -int(row.get("id") or 0))
+                found = max(rows, key=admin_price_score)
+                keep_by_key[key] = found
+                # Refresh only supplier_price; never overwrite the chosen admin price.
+                sb_patch("plans", {"id": f"eq.{found['id']}"}, {
+                    "plan_name": label, "active": True, "supplier_price": supplier_price
+                })
+                for duplicate in rows:
+                    if int(duplicate["id"]) != int(found["id"]) and duplicate.get("active"):
+                        sb_patch("plans", {"id": f"eq.{duplicate['id']}"}, {"active": False})
+                        removed_duplicate_plans += 1
             else:
                 sb_post("plans", {
                     "product_id": local_id, "plan_name": label,
@@ -253,17 +288,17 @@ def sync_arnav_catalog(remote=None):
                 })
             synced_plans += 1
 
-        # Only retire old plans if supplier explicitly returned a non-empty plan list.
-        if labels:
-            old = sb_get("plans", {
-                "product_id": f"eq.{local_id}", "active": "eq.true",
-                "select": "id,plan_name"
-            })
-            for old_plan in old:
-                if str(old_plan.get("plan_name", "")).strip() not in labels:
-                    sb_patch("plans", {"id": f"eq.{old_plan['id']}"}, {"active": False})
+        # Deactivate plans removed from supplier, but only when supplier gave a non-empty list.
+        if unique_remote:
+            for key, rows in local_groups.items():
+                if key not in unique_remote:
+                    for row in rows:
+                        if row.get("active"):
+                            sb_patch("plans", {"id": f"eq.{row['id']}"}, {"active": False})
 
-    return {"new_products": added_products, "plans_synced": synced_plans}
+
+    return {"new_products": added_products, "plans_synced": synced_plans,
+            "duplicate_plans_deactivated": removed_duplicate_plans}
 
 
 def _automatic_catalog_sync_loop():
@@ -1496,3 +1531,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
