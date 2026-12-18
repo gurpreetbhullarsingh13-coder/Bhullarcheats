@@ -28,7 +28,7 @@ ADMIN_ID = 8967705774
 BASE = "https://arnavreseller.shop/api/v1/reseller"
 FAM_BASE = "https://famgateway.in/api"
 PORT = int(os.getenv("PORT", "10000"))
-SUPPORT = os.getenv("SUPPORT_CONTACT", "Contact Admin")
+SUPPORT = os.getenv("SUPPORT_CONTACT", "https://t.me/BhullarcheatSupport")
 
 # Small in-process cache: supplier catalog for 3 minutes, maintenance state for 20 seconds.
 _arnav_cache_lock = threading.Lock()
@@ -95,7 +95,7 @@ def load_bot_settings():
             return rows[0]["settings"]
     except Exception:
         log.exception("Could not load bot_settings; using safe defaults")
-    return {"support_url": "", "support_text": SUPPORT, "custom_commands": {}}
+    return {"support_url": SUPPORT, "support_text": "Customer support ke liye neeche button dabayein.", "custom_commands": {}}
 
 def save_bot_settings(settings):
     rows = sb_get("bot_settings", {"id": "eq.1", "select": "id", "limit": "1"})
@@ -831,7 +831,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif d == "funds": await funds(q)
         elif d == "support":
             settings = await asyncio.to_thread(load_bot_settings)
-            support_url = str(settings.get("support_url") or "").strip()
+            support_url = str(settings.get("support_url") or SUPPORT).strip()
             support_text = str(settings.get("support_text") or SUPPORT)
             rows = ([[InlineKeyboardButton("💬 CHAT WITH SUPPORT", url=support_url)]] if support_url else [])
             rows.append(back_row())
@@ -1338,8 +1338,12 @@ async def set_support_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     settings = await asyncio.to_thread(load_bot_settings)
     settings["support_url"] = url
     settings["support_text"] = "Customer support ke liye neeche button dabayein."
-    await asyncio.to_thread(save_bot_settings, settings)
-    await update.message.reply_text("✅ Support link update ho gaya.")
+    try:
+        await asyncio.to_thread(save_bot_settings, settings)
+        await update.message.reply_text("✅ Support link update ho gaya.")
+    except Exception:
+        log.exception("Could not save support link; using configured default support URL")
+        await update.message.reply_text("⚠️ Database mein save nahi hua, lekin configured support link SUPPORT button par available rahega.")
 
 async def add_custom_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update.effective_user):
