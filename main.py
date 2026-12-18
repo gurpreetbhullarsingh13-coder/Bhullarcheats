@@ -193,6 +193,90 @@ def arnav_reset(key, api_id, action, password=None):
     if password is not None: body["password"]=password
     return arnav_request("POST", "/keys/reset", json=body, timeout=90)
 
+def sync_arnav_catalog(remote=None):
+    """Sync supplier products/plans into Supabase without overwriting admin selling prices.
+
+    Existing matching plans keep their selling_price. New plans are created at the
+    supplier price as a starting value and should be reviewed by the admin.
+    """
+    if remote is None:
+        remote = arnav_products_cached(True)
+    if not isinstance(remote, list) or not remote:
+        raise ValueError("Arnav returned an empty product catalog; refusing to change the shop")
+
+    added_products = 0
+    synced_plans = 0
+    for item in remote:
+        if not isinstance(item, dict):
+            continue
+        supplier_pid = int(item.get("pid") or item.get("id") or 0)
+        if not supplier_pid:
+            continue
+        name = item.get("product_name") or item.get("name") or "Product"
+        existing = sb_get("products", {"arnav_pid": f"eq.{supplier_pid}", "select": "id", "limit": "1"})
+        if existing:
+            local_id = existing[0]["id"]
+            sb_patch("products", {"id": f"eq.{local_id}"}, {"name": name, "active": True})
+        else:
+            created = sb_post("products", {
+                "arnav_pid": supplier_pid, "name": name,
+                "description": item.get("description", ""), "active": True
+            })
+            local_id = created[0]["id"]
+            added_products += 1
+
+        remote_plans = item.get("durations") or item.get("plans") or []
+        labels = set()
+        for remote_plan in remote_plans:
+            if not isinstance(remote_plan, dict):
+                continue
+            label = remote_plan.get("plan") or remote_plan.get("duration")
+            if not label:
+                continue
+            label = str(label).strip()
+            if not label:
+                continue
+            labels.add(label)
+            found = sb_get("plans", {
+                "product_id": f"eq.{local_id}", "plan_name": f"eq.{label}",
+                "select": "id,active,selling_price,supplier_price", "limit": "1"
+            })
+            supplier_price = remote_plan.get("reseller_price", remote_plan.get("price", 0))
+            supplier_price = float(supplier_price or 0)
+            if found:
+                patch_data = {"active": True, "supplier_price": supplier_price}
+                sb_patch("plans", {"id": f"eq.{found[0]['id']}"}, patch_data)
+            else:
+                sb_post("plans", {
+                    "product_id": local_id, "plan_name": label,
+                    "selling_price": supplier_price, "supplier_price": supplier_price, "active": True
+                })
+            synced_plans += 1
+
+        # Only retire old plans if supplier explicitly returned a non-empty plan list.
+        if labels:
+            old = sb_get("plans", {
+                "product_id": f"eq.{local_id}", "active": "eq.true",
+                "select": "id,plan_name"
+            })
+            for old_plan in old:
+                if str(old_plan.get("plan_name", "")).strip() not in labels:
+                    sb_patch("plans", {"id": f"eq.{old_plan['id']}"}, {"active": False})
+
+    return {"new_products": added_products, "plans_synced": synced_plans}
+
+
+def _automatic_catalog_sync_loop():
+    """Refresh Arnav catalog periodically; errors are logged and retried next cycle."""
+    while True:
+        try:
+            result = sync_arnav_catalog()
+            log.info("Automatic Arnav catalog sync complete: %s", result)
+        except Exception:
+            log.exception("Automatic Arnav catalog sync failed; will retry")
+        time.sleep(300)
+
+
 def get_catalog():
     products = sb_get("products", {"select": "*", "active": "eq.true", "order": "id.asc"})
     output = []
@@ -527,6 +611,15 @@ def rpc(name, payload):
 
 
 async def _purchase_plan_impl(q, user, product_id, plan_id):
+    # Refresh supplier catalog before validating the selected plan. No wallet debit occurs here.
+    try:
+        live_catalog = await asyncio.to_thread(arnav_products_cached, True)
+        await asyncio.to_thread(sync_arnav_catalog, live_catalog)
+    except Exception as exc:
+        log.exception("Automatic pre-purchase catalog sync failed")
+        await edit_or_reply(q, f"⚠️ Supplier catalog abhi sync nahi ho paaya: {str(exc)[:180]}. Thodi der baad try karo.", kb([back_row("products")]))
+        return
+
     # Make sure the customer row exists before the atomic wallet reservation.
     ensure_customer(user)
 
@@ -589,13 +682,19 @@ async def _purchase_plan_impl(q, user, product_id, plan_id):
             return
         live_products = await asyncio.to_thread(arnav_products_cached)
         live_product = next((x for x in live_products if int(x.get("pid") or 0) == int(product["arnav_pid"])), None)
-        live_plans = (live_product or {}).get("durations", [])
-        if not any(isinstance(x, dict) and x.get("plan") == exact_plan for x in live_plans):
+        live_plans = (live_product or {}).get("durations") or (live_product or {}).get("plans") or []
+        def supplier_has_plan(items, wanted):
+            return any(
+                isinstance(item, dict)
+                and str(item.get("plan") or item.get("duration") or "").strip() == str(wanted).strip()
+                for item in items
+            )
+        if not supplier_has_plan(live_plans, exact_plan):
             # Force a fresh catalog read once before rejecting a stale local plan.
             live_products = await asyncio.to_thread(arnav_products_cached, True)
             live_product = next((x for x in live_products if int(x.get("pid") or 0) == int(product["arnav_pid"])), None)
-            live_plans = (live_product or {}).get("durations", [])
-            if not any(isinstance(x, dict) and x.get("plan") == exact_plan for x in live_plans):
+            live_plans = (live_product or {}).get("durations") or (live_product or {}).get("plans") or []
+            if not supplier_has_plan(live_plans, exact_plan):
                 await edit_or_reply(q, "❌ Supplier ka plan update ho gaya hai. Admin ko Arnav Products re-import karne ko bolo.", kb([back_row("products")]))
                 return
     except Exception as exc:
@@ -977,19 +1076,19 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not is_admin(user): return
             pid = int(d.split(":")[1])
             plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*", "order": "id.asc"})
-            rows = [[InlineKeyboardButton(f"{x['plan_name'][:28]} — {money(x['selling_price'])}", callback_data=f"setprice:{x['id']}")] for x in plans]
+            rows = [[InlineKeyboardButton(f"{x['plan_name'][:20]} | Sell {money(x['selling_price'])} | API {money(x.get('supplier_price') or 0)}", callback_data=f"setprice:{x['id']}")] for x in plans]
             rows.insert(0, [InlineKeyboardButton("📝 MANAGE ALL PRICES (ONE MESSAGE)", callback_data=f"bulkprices:{pid}")])
             rows.append(back_row("admin_edit_plan"))
             await edit_or_reply(q, "Plan select karo ya ek hi message mein is panel ke sabhi prices update karo:", kb(rows))
         elif d.startswith("bulkprices:"):
             if not is_admin(user): return
             pid = int(d.split(":")[1])
-            plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "id,plan_name,selling_price", "order": "id.asc"})
+            plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "id,plan_name,selling_price,supplier_price", "order": "id.asc"})
             if not plans:
                 await edit_or_reply(q, "Is panel mein active plans nahi hain.", kb([back_row(f"editplans:{pid}")]))
                 return
             context.user_data["action"] = f"bulkprices:{pid}"
-            template = "\n".join(f"{x['plan_name']} | {x['selling_price']}" for x in plans)
+            template = "\n".join(f"{x['plan_name']} | Selling: {x['selling_price']} | Latest Arnav: {x.get('supplier_price') or 0}" for x in plans)
             prompt = (
                 "📝 MANAGE ALL PRICES\n\n"
                 "Neeche sabhi plans ki prices ek saath edit karke EK message mein bhejo.\n"
@@ -1019,33 +1118,12 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit_or_reply(q, "✅ Plan store se delete kar diya. Purane orders safe hain.", kb([back_row("admin_delete_plan")]))
         elif d == "admin_import":
             if not is_admin(user): return
-            remote = await asyncio.to_thread(arnav_products_cached, True)
-            added = 0
-            for p in remote:
-                pid = int(p.get("pid") or p.get("id") or 0)
-                name = p.get("product_name") or p.get("name") or "Product"
-                existing = sb_get("products", {"arnav_pid": f"eq.{pid}", "select": "id", "limit": "1"}) if pid else []
-                if existing:
-                    local_product_id=existing[0]["id"]
-                    sb_patch("products", {"id":f"eq.{local_product_id}"}, {"name":name,"active":True})
-                else:
-                    newp = sb_post("products", {"arnav_pid": pid or None, "name": name,
-                                                "description": p.get("description", ""), "active": True})[0]
-                    local_product_id=newp["id"]
-                    added += 1
-                # Exact plan string from supplier is stored unchanged in plan_name.
-                for pl in p.get("durations", p.get("plans", [])):
-                    if not isinstance(pl, dict): continue
-                    label = pl.get("plan") or pl.get("duration")
-                    if not label: continue
-                    existing_plan=sb_get("plans", {"product_id":f"eq.{local_product_id}","plan_name":f"eq.{label}","select":"id,selling_price","limit":"1"})
-                    if existing_plan:
-                        sb_patch("plans", {"id":f"eq.{existing_plan[0]['id']}"}, {"active":True})
-                    else:
-                        price = pl.get("reseller_price", pl.get("price", 0))
-                        sb_post("plans", {"product_id": local_product_id, "plan_name": label,
-                                          "selling_price": float(price), "active": True})
-            await edit_or_reply(q, f"✅ Import complete. New products: {added}\nPrices imported from reseller as starting prices. Edit selling prices before launch.", kb([back_row("admin")]))
+            result = await asyncio.to_thread(sync_arnav_catalog)
+            await edit_or_reply(
+                q,
+                f"✅ Import complete. New products: {result['new_products']}\nSupplier plans synced: {result['plans_synced']}\nExisting selling prices safe rakhi gayi hain.",
+                kb([back_row("admin")])
+            )
         elif d == "admin_add":
             if not is_admin(user): return
             context.user_data["action"] = "admin_add"
@@ -1060,7 +1138,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not is_admin(user): return
             pid = int(d.split(":")[1])
             plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*"})
-            rows = [[InlineKeyboardButton(f"{x['plan_name']} — {money(x['selling_price'])}", callback_data=f"setprice:{x['id']}")] for x in plans]
+            rows = [[InlineKeyboardButton(f"{x['plan_name'][:20]} | Sell {money(x['selling_price'])} | API {money(x.get('supplier_price') or 0)}", callback_data=f"setprice:{x['id']}")] for x in plans]
             rows.append(back_row("admin"))
             await edit_or_reply(q, "Plan select karo:", kb(rows))
         elif d.startswith("setprice:"):
@@ -1390,6 +1468,9 @@ def main():
         raise RuntimeError(f"Arnav API startup check failed: {exc}") from exc
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    # Keep local products/plans aligned with supplier changes every five minutes.
+    threading.Thread(target=_automatic_catalog_sync_loop, daemon=True, name="arnav-catalog-sync").start()
 
     app = (
         Application.builder()
