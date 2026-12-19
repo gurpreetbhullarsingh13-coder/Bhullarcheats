@@ -28,7 +28,8 @@ ADMIN_ID = 8967705774
 BASE = "https://arnavreseller.shop/api/v1/reseller"
 FAM_BASE = "https://famgateway.in/api"
 PORT = int(os.getenv("PORT", "10000"))
-SUPPORT = os.getenv("SUPPORT_CONTACT", "Contact Admin")
+SUPPORT = os.getenv("SUPPORT_CONTACT", "Bhullarcheats Support")
+DEFAULT_SUPPORT_URL = "https://t.me/BhullarcheatSupport"
 
 # Small in-process cache: supplier catalog for 3 minutes, maintenance state for 20 seconds.
 _arnav_cache_lock = threading.Lock()
@@ -95,7 +96,7 @@ def load_bot_settings():
             return rows[0]["settings"]
     except Exception:
         log.exception("Could not load bot_settings; using safe defaults")
-    return {"support_url": "", "support_text": SUPPORT, "custom_commands": {}}
+    return {"support_url": DEFAULT_SUPPORT_URL, "support_text": SUPPORT, "custom_commands": {}, "resellers": []}
 
 def save_bot_settings(settings):
     rows = sb_get("bot_settings", {"id": "eq.1", "select": "id", "limit": "1"})
@@ -122,14 +123,22 @@ async def edit_or_reply(q, text, markup=None):
         if q.message:
             await q.message.reply_text(text, reply_markup=markup)
 def main_keyboard(user):
+    settings = load_bot_settings()
+    reseller_ids = {int(x.get("telegram_id", 0)) for x in settings.get("resellers", []) if str(x.get("telegram_id", "")).isdigit()}
     rows = [
-        [InlineKeyboardButton("🛒 PRODUCTS", callback_data="products")],
-        [InlineKeyboardButton("👤 MY ACCOUNT", callback_data="account"),
-         InlineKeyboardButton("📦 MY ORDERS", callback_data="orders")],
-        [InlineKeyboardButton("🔑 MY KEYS", callback_data="keys"),
-         InlineKeyboardButton("💳 ADD FUNDS", callback_data="funds")],
-        [InlineKeyboardButton("📞 SUPPORT", callback_data="support")]
+        [InlineKeyboardButton("🛒 SHOP", callback_data="products"),
+         InlineKeyboardButton("🔔 UPDATES", url="https://t.me/Bhullarcheat")],
+        [InlineKeyboardButton("🎁 LUCKY WHEEL", callback_data="lucky_wheel")],
+        [InlineKeyboardButton("💳 ADD BALANCE", callback_data="funds"),
+         InlineKeyboardButton("🕒 HISTORY", callback_data="orders")],
+        [InlineKeyboardButton("👤 PROFILE", callback_data="account"),
+         InlineKeyboardButton("👥 REFERRAL", callback_data="referral"),
+         InlineKeyboardButton("📤 SHARE", callback_data="share")],
+        [InlineKeyboardButton("🎓 TUTORIAL", callback_data="tutorial"),
+         InlineKeyboardButton("💬 SUPPORT", callback_data="support")],
     ]
+    if user and user.id in reseller_ids:
+        rows.append([InlineKeyboardButton("🏪 RESELLER PANEL", callback_data="reseller_panel")])
     if is_admin(user):
         rows.append([InlineKeyboardButton("⚙️ ADMIN PANEL", callback_data="admin")])
     return kb(rows)
@@ -214,11 +223,42 @@ def create_fam_order(amount, user):
         raise ValueError("FamGateway did not return a successful order")
     return data["data"]
 
-def verify_fam_order(order_id):
-    r = requests.get(f"{FAM_BASE}/verify-order.php",
-        headers={"X-Api-Key": FAM_KEY}, params={"order_id": order_id}, timeout=20)
-    r.raise_for_status()
-    return r.json()
+def verify_fam_order(order_id, attempts=3):
+    """Verify a FamGateway order, retrying temporary gateway/network failures.
+
+    A timeout/408 is an UNKNOWN result, not a failed payment. The caller leaves
+    the payment pending and the background checker will try again later.
+    """
+    url = f"{FAM_BASE}/verify-order.php"
+    last_error = None
+    for attempt in range(max(1, int(attempts))):
+        try:
+            response = requests.get(
+                url,
+                headers={"X-Api-Key": FAM_KEY},
+                params={"order_id": order_id},
+                timeout=(10, 35),
+            )
+            if response.status_code == 408 or response.status_code == 429 or response.status_code >= 500:
+                last_error = requests.HTTPError(
+                    f"{response.status_code} Server response from FamGateway",
+                    response=response,
+                )
+                if attempt + 1 < attempts:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise last_error
+            response.raise_for_status()
+            return response.json()
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(2 ** attempt)
+                continue
+            raise
+    if last_error:
+        raise last_error
+    raise RuntimeError("FamGateway verification could not be completed")
 
 def _fam_verified_fields(response):
     """Normalize the documented FamGateway verify response and nested variants."""
@@ -374,7 +414,13 @@ class Handler(BaseHTTPRequestHandler):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         ensure_customer(update.effective_user)
-        await update.message.reply_text("✨ BHULLARCHEATS ✨\n━━━━━━━━━━━━━━\nPremium Digital Store\nChoose an option:", reply_markup=main_keyboard(update.effective_user))
+        await update.message.reply_text(
+            "🎉 WELCOME TO BHULLARCHEATS 🎉\n━━━━━━━━━━━━━━━━━━\n"
+            "💎 Premium Gaming Keys & Panels\n\n"
+            "✨ Wide Product Catalog\n🚀 Instant Key Delivery\n💳 Secure UPI Payments\n🎁 Rewards & Offers\n🎧 Customer Support\n\n"
+            "👇 Select an option below:",
+            reply_markup=main_keyboard(update.effective_user)
+        )
     except Exception:
         log.exception("Start/customer DB failed")
         await update.message.reply_text("⚠️ Store database connect nahi ho pa raha. Admin se contact karo.")
@@ -489,6 +535,7 @@ async def admin_panel(q):
         [InlineKeyboardButton("✏️ Edit Plan / Price", callback_data="admin_edit_plan")],
         [InlineKeyboardButton("🗑️ Delete Plan", callback_data="admin_delete_plan")],
         [InlineKeyboardButton("👥 Customers", callback_data="admin_customers")],
+        [InlineKeyboardButton("🤝 Manage Resellers", callback_data="admin_resellers")],
         [InlineKeyboardButton("➕ Add Wallet Balance", callback_data="admin_wallet_add")],
         [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
         [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
@@ -734,7 +781,12 @@ async def _purchase_plan_impl(q, user, product_id, plan_id):
         )
         await edit_or_reply(
             q,
-            f"✅ PURCHASE SUCCESSFUL\n━━━━━━━━━━━━━━\nOrder: #{order_id}\nProduct: {product['name']}\nPlan: {exact_plan}\nPaid: {money(amount)}\n\n{delivery_text}\n\nKey MY KEYS section mein bhi save hai.",
+            f"💎 PAYMENT SUCCESSFUL 💎\n━━━━━━━━━━━━━━\n"
+            f"🧾 Order ID: #{order_id}\n📦 Product: {product['name']}\n"
+            f"🏷️ Plan: {exact_plan}\n💰 Paid: {money(amount)}\n"
+            f"💳 Payment: Wallet Balance\n\n🔑 YOUR KEY\n{delivery_text}\n\n"
+            f"💵 Remaining Balance: {money(wallet(user.id))}\n"
+            f"✅ Key MY KEYS mein bhi save hai.",
             kb(
                 ([[InlineKeyboardButton("📋 COPY KEY", copy_text=CopyTextButton(text=str(license_key)))]]
                  if len(str(license_key)) <= 256 else [])
@@ -817,6 +869,7 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("✏️ Edit Plan / Price", callback_data="admin_edit_plan")],
         [InlineKeyboardButton("🗑️ Delete Plan", callback_data="admin_delete_plan")],
         [InlineKeyboardButton("👥 Customers", callback_data="admin_customers")],
+        [InlineKeyboardButton("🤝 Manage Resellers", callback_data="admin_resellers")],
         [InlineKeyboardButton("➕ Add Wallet Balance", callback_data="admin_wallet_add")],
         [InlineKeyboardButton("➖ Deduct Wallet Balance", callback_data="admin_wallet_deduct")],
         [InlineKeyboardButton("💳 Payments", callback_data="admin_payments")],
@@ -848,6 +901,35 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if d == "home":
             await edit_or_reply(q, "🔥 BHULLARCHEATS MENU", main_keyboard(user))
+        elif d == "admin_resellers":
+            if not is_admin(user): return
+            settings = await asyncio.to_thread(load_bot_settings)
+            resellers = settings.get("resellers", [])
+            rows = [[InlineKeyboardButton(f"❌ {r.get('name','Reseller')} ({r.get('telegram_id')})", callback_data=f"reseller_remove:{r.get('telegram_id')}")] for r in resellers]
+            rows.append([InlineKeyboardButton("➕ ADD RESELLER", callback_data="reseller_add")])
+            rows.append(back_row("admin"))
+            await edit_or_reply(q, "🤝 RESELLER MANAGEMENT\nExisting reseller ko remove karne ke liye uska button dabao.", kb(rows))
+        elif d == "reseller_add":
+            if not is_admin(user): return
+            context.user_data["action"] = "reseller_add"
+            await edit_or_reply(q, "Telegram ID | Name bhejo. Example:\n123456789 | Rahul", kb([back_row("admin_resellers")]))
+        elif d.startswith("reseller_remove:"):
+            if not is_admin(user): return
+            rid = int(d.split(":")[1])
+            settings = await asyncio.to_thread(load_bot_settings)
+            settings["resellers"] = [r for r in settings.get("resellers", []) if int(r.get("telegram_id", 0)) != rid]
+            await asyncio.to_thread(save_bot_settings, settings)
+            await edit_or_reply(q, f"✅ Reseller {rid} removed.", kb([back_row("admin_resellers")]))
+        elif d == "reseller_panel":
+            settings = await asyncio.to_thread(load_bot_settings)
+            allowed = any(str(r.get("telegram_id")) == str(user.id) for r in settings.get("resellers", []))
+            if not allowed:
+                await edit_or_reply(q, "⛔ Reseller access nahi hai.", kb([back_row("home")]))
+            else:
+                await edit_or_reply(q, "🏪 RESELLER PANEL\n\nProducts browse karein aur apne orders/keys manage karein.", kb([[InlineKeyboardButton("🛒 SHOP", callback_data="products")], [InlineKeyboardButton("📦 MY ORDERS", callback_data="orders")], back_row()]))
+        elif d in ("lucky_wheel", "referral", "share", "tutorial"):
+            msg = {"lucky_wheel":"🎁 Lucky Wheel abhi coming soon hai.", "referral":"👥 Referral program abhi coming soon hai.", "share":"📤 Share Bhullarcheats with friends: https://t.me/Bhullarcheat", "tutorial":"🎓 Tutorial abhi update ho raha hai."}[d]
+            await edit_or_reply(q, msg, kb([back_row("home")]))
         elif d == "products": await show_products(q)
         elif d.startswith("prod:"): await show_product(q, int(d.split(":")[1]))
         elif d == "account": await account(q, user)
@@ -856,9 +938,10 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         elif d == "funds": await funds(q)
         elif d == "support":
             settings = await asyncio.to_thread(load_bot_settings)
-            support_url = str(settings.get("support_url") or "").strip()
+            support_url = str(settings.get("support_url") or DEFAULT_SUPPORT_URL).strip()
             support_text = str(settings.get("support_text") or SUPPORT)
-            rows = ([[InlineKeyboardButton("💬 CHAT WITH SUPPORT", url=support_url)]] if support_url else [])
+            support_url = support_url or DEFAULT_SUPPORT_URL
+            rows = [[InlineKeyboardButton("💬 CHAT WITH SUPPORT", url=support_url)]]
             rows.append(back_row())
             await edit_or_reply(q, f"📞 SUPPORT\n{support_text}\n\nNeeche button se direct message karein." if support_url else f"📞 Support: {support_text}", kb(rows))
         elif d.startswith("keymanage:"):
@@ -1208,9 +1291,29 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             await update.message.reply_text("Valid amount ₹50–₹10,000 bhejo. Order create nahi hua.")
         return
+    msg = (update.message.text or "").strip()
+    if action == "reseller_add":
+        if not is_admin(user):
+            context.user_data.pop("action", None); return
+        try:
+            parts = [x.strip() for x in msg.split("|", 1)]
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1]:
+                raise ValueError("Format: Telegram ID | Name")
+            settings = await asyncio.to_thread(load_bot_settings)
+            entries = settings.setdefault("resellers", [])
+            rid = int(parts[0])
+            if any(int(r.get("telegram_id", 0)) == rid for r in entries):
+                raise ValueError("Ye Telegram ID pehle se reseller hai.")
+            entries.append({"telegram_id": rid, "name": parts[1][:60]})
+            await asyncio.to_thread(save_bot_settings, settings)
+            await update.message.reply_text(f"✅ Reseller added: {parts[1]} ({rid})")
+        except Exception as exc:
+            await update.message.reply_text(f"❌ {exc}")
+        finally:
+            context.user_data.pop("action", None)
+        return
     if not is_admin(user):
         context.user_data.pop("action", None); return
-    msg = (update.message.text or "").strip()
     import re
 
     def split_admin_pair(value, *, allow_reason=False):
