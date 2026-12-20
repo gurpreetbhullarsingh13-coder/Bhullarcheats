@@ -957,7 +957,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await edit_or_reply(q, f"💰 RESELLER PRICE MANAGEMENT\nReseller ID: {rid}\nPanel select karo:", kb(rows))
         elif d.startswith("admin_resprice_plans:"):
             if not is_admin(user): return
-            _, _, rid, pid = d.split(":", 3)
+            _, rid, pid = d.split(":", 2)
             rid, pid = int(rid), int(pid)
             plans = await asyncio.to_thread(sb_get, "plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "id,plan_name,selling_price", "order": "id.asc"})
             settings = await asyncio.to_thread(load_bot_settings)
