@@ -105,6 +105,18 @@ def save_bot_settings(settings):
     else:
         sb_post("bot_settings", {"id": 1, "settings": settings})
 
+def reseller_record(user_id):
+    settings = load_bot_settings()
+    return next((r for r in settings.get("resellers", []) if str(r.get("telegram_id")) == str(user_id)), None)
+
+def reseller_plan_price(user_id, plan):
+    record = reseller_record(user_id)
+    if record:
+        value = (record.get("prices") or {}).get(str(plan.get("id")))
+        if value is not None:
+            return Decimal(str(value))
+    return Decimal(str(plan.get("selling_price", 0)))
+
 def display_plan_name(value):
     # Supplier plan name stays untouched for API purchase; only hide an accidental
     # embedded price suffix in the customer-facing label.
@@ -442,7 +454,7 @@ async def show_products(q):
         log.exception("Product list failed")
         await edit_or_reply(q, "❌ Products load nahi hue. Admin Arnav API aur Supabase check kare.", kb([back_row()]))
 
-async def show_product(q, pid):
+async def show_product(q, pid, user=None):
     products = sb_get("products", {"id": f"eq.{pid}", "active": "eq.true", "select": "*", "limit": "1"})
     if not products:
         await edit_or_reply(q, "Product nahi mila.", kb([back_row("products")]))
@@ -450,7 +462,7 @@ async def show_product(q, pid):
     # Supabase REST returns a list of rows, even when limit=1.
     p = products[0]
     plans = sb_get("plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "*", "order": "id.asc"})
-    rows = [[InlineKeyboardButton(f"🛍️ {display_plan_name(x['plan_name'])} — {money(x['selling_price'])}", callback_data=f"buy:{pid}:{x['id']}")] for x in plans]
+    rows = [[InlineKeyboardButton(f"🛍️ {display_plan_name(x['plan_name'])} — {money(reseller_plan_price(user.id, x) if user and reseller_record(user.id) else x['selling_price'])}", callback_data=f"buy:{pid}:{x['id']}")] for x in plans]
     rows.append(back_row("products"))
     await edit_or_reply(q, f"💎 {p['name']}\n━━━━━━━━━━━━━━\n{p.get('description') or 'Premium digital product'}\n\n💰 AVAILABLE PLANS", kb(rows))
 
@@ -647,7 +659,7 @@ async def _purchase_plan_impl(q, user, product_id, plan_id):
         return
 
     exact_plan = str(plan["plan_name"])
-    amount = Decimal(str(plan["selling_price"]))
+    amount = reseller_plan_price(user.id, plan) if reseller_record(user.id) else Decimal(str(plan["selling_price"]))
     if amount <= 0:
         await edit_or_reply(q, "❌ Is plan ki price sahi set nahi hai. Admin se contact karo.", kb([back_row("products")]))
         return
@@ -905,10 +917,66 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not is_admin(user): return
             settings = await asyncio.to_thread(load_bot_settings)
             resellers = settings.get("resellers", [])
-            rows = [[InlineKeyboardButton(f"❌ {r.get('name','Reseller')} ({r.get('telegram_id')})", callback_data=f"reseller_remove:{r.get('telegram_id')}")] for r in resellers]
+            rows = [[InlineKeyboardButton(f"👤 {r.get('name','Reseller')} ({r.get('telegram_id')})", callback_data=f"reseller_manage:{r.get('telegram_id')}")] for r in resellers]
             rows.append([InlineKeyboardButton("➕ ADD RESELLER", callback_data="reseller_add")])
             rows.append(back_row("admin"))
-            await edit_or_reply(q, "🤝 RESELLER MANAGEMENT\nExisting reseller ko remove karne ke liye uska button dabao.", kb(rows))
+            await edit_or_reply(q, "🤝 RESELLER MANAGEMENT\nReseller select karke account, prices ya access manage karo.", kb(rows))
+        elif d.startswith("reseller_manage:"):
+            if not is_admin(user): return
+            rid = int(d.split(":", 1)[1])
+            settings = await asyncio.to_thread(load_bot_settings)
+            record = next((r for r in settings.get("resellers", []) if str(r.get("telegram_id")) == str(rid)), None)
+            if not record:
+                await edit_or_reply(q, "Reseller nahi mila.", kb([back_row("admin_resellers")]))
+                return
+            rows = [
+                [InlineKeyboardButton("💰 MANAGE RESELLER PRICES", callback_data=f"admin_resprice_products:{rid}")],
+                [InlineKeyboardButton("👤 VIEW RESELLER ACCOUNT", callback_data=f"admin_reseller_account:{rid}")],
+                [InlineKeyboardButton("❌ REMOVE RESELLER", callback_data=f"reseller_remove:{rid}")],
+                back_row("admin_resellers")
+            ]
+            await edit_or_reply(q, f"🤝 RESELLER: {record.get('name','-')}\nTelegram ID: {rid}\nChoose admin action:", kb(rows))
+        elif d.startswith("admin_reseller_account:"):
+            if not is_admin(user): return
+            rid = int(d.split(":", 1)[1])
+            settings = await asyncio.to_thread(load_bot_settings)
+            record = next((r for r in settings.get("resellers", []) if str(r.get("telegram_id")) == str(rid)), None)
+            if not record:
+                await edit_or_reply(q, "Reseller nahi mila.", kb([back_row("admin_resellers")]))
+                return
+            bal = await asyncio.to_thread(wallet, rid)
+            orders = await asyncio.to_thread(sb_get, "orders", {"telegram_id": f"eq.{rid}", "select": "id,status,amount", "limit": "200"})
+            spent = sum((Decimal(str(o.get("amount", 0))) for o in orders if o.get("status") == "success"), Decimal("0"))
+            await edit_or_reply(q, f"👤 RESELLER ACCOUNT\nName: {record.get('name','-')}\nTelegram ID: {rid}\nWallet: {money(bal)}\nTotal orders: {len(orders)}\nTotal spent: {money(spent)}\nCustom prices: {len(record.get('prices') or {})}", kb([back_row(f"reseller_manage:{rid}")]))
+        elif d.startswith("admin_resprice_products:"):
+            if not is_admin(user): return
+            rid = int(d.split(":", 1)[1])
+            products = await asyncio.to_thread(sb_get, "products", {"select": "id,name", "active": "eq.true", "order": "id.asc", "limit": "200"})
+            rows = [[InlineKeyboardButton(p["name"][:38], callback_data=f"admin_resprice_plans:{rid}:{p['id']}")] for p in products]
+            rows.append(back_row(f"reseller_manage:{rid}"))
+            await edit_or_reply(q, f"💰 RESELLER PRICE MANAGEMENT\nReseller ID: {rid}\nPanel select karo:", kb(rows))
+        elif d.startswith("admin_resprice_plans:"):
+            if not is_admin(user): return
+            _, _, rid, pid = d.split(":", 3)
+            rid, pid = int(rid), int(pid)
+            plans = await asyncio.to_thread(sb_get, "plans", {"product_id": f"eq.{pid}", "active": "eq.true", "select": "id,plan_name,selling_price", "order": "id.asc"})
+            settings = await asyncio.to_thread(load_bot_settings)
+            rec = next((r for r in settings.get("resellers", []) if str(r.get("telegram_id")) == str(rid)), None)
+            if not rec:
+                await edit_or_reply(q, "Reseller nahi mila.", kb([back_row("admin_resellers")]))
+                return
+            prices = rec.get("prices") or {}
+            rows = [[InlineKeyboardButton(f"{x['plan_name'][:22]} — {money(prices.get(str(x['id']), x['selling_price']))}", callback_data=f"admin_resprice_set:{rid}:{x['id']}")] for x in plans]
+            rows.append(back_row(f"admin_resprice_products:{rid}"))
+            await edit_or_reply(q, "Plan choose karo. Yahan set ki gayi price sirf isi reseller ke customers ko dikhegi:", kb(rows))
+        elif d.startswith("admin_resprice_set:"):
+            if not is_admin(user): return
+            _, _, rid, plan_id = d.split(":", 3)
+            rid, plan_id = int(rid), int(plan_id)
+            plan = await asyncio.to_thread(sb_get, "plans", {"id": f"eq.{plan_id}", "select": "id,plan_name,selling_price,product_id", "limit": "1"})
+            if not plan: raise ValueError("Plan nahi mila")
+            context.user_data["action"] = f"admin_resprice_set:{rid}:{plan_id}"
+            await edit_or_reply(q, f"💰 {plan[0]['plan_name']}\nDefault price: {money(plan[0]['selling_price'])}\nReseller ID: {rid}\nNew customer selling price bhejo (₹1 ya usse zyada).", kb([back_row(f"admin_resprice_plans:{rid}:{plan[0]['product_id']}")]))
         elif d == "reseller_add":
             if not is_admin(user): return
             context.user_data["action"] = "reseller_add"
@@ -926,12 +994,21 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not allowed:
                 await edit_or_reply(q, "⛔ Reseller access nahi hai.", kb([back_row("home")]))
             else:
-                await edit_or_reply(q, "🏪 RESELLER PANEL\n\nProducts browse karein aur apne orders/keys manage karein.", kb([[InlineKeyboardButton("🛒 SHOP", callback_data="products")], [InlineKeyboardButton("📦 MY ORDERS", callback_data="orders")], back_row()]))
+                await edit_or_reply(q, "🏪 RESELLER PANEL\n\nYahan se products buy karein aur apna reseller account / orders dekhein. Price aur account settings sirf Admin manage karega.", kb([[InlineKeyboardButton("🛒 SHOP", callback_data="products")], [InlineKeyboardButton("👤 MY RESELLER ACCOUNT", callback_data="reseller_account")], [InlineKeyboardButton("📦 MY ORDERS", callback_data="orders")], back_row()]))
+        elif d == "reseller_account":
+            record = await asyncio.to_thread(reseller_record, user.id)
+            if not record:
+                await edit_or_reply(q, "⛔ Reseller access nahi hai.", kb([back_row("home")]))
+            else:
+                bal = await asyncio.to_thread(wallet, user.id)
+                orders = await asyncio.to_thread(sb_get, "orders", {"telegram_id": f"eq.{user.id}", "select": "id,status,amount", "limit": "200"})
+                spent = sum((Decimal(str(o.get("amount", 0))) for o in orders if o.get("status") == "success"), Decimal("0"))
+                await edit_or_reply(q, f"👤 RESELLER ACCOUNT\nName: {record.get('name','-')}\nTelegram ID: {user.id}\nWallet: {money(bal)}\nTotal orders: {len(orders)}\nTotal spent: {money(spent)}\nCustom prices: {len(record.get('prices') or {})}", kb([back_row("reseller_panel")]))
         elif d in ("lucky_wheel", "referral", "share", "tutorial"):
             msg = {"lucky_wheel":"🎁 Lucky Wheel abhi coming soon hai.", "referral":"👥 Referral program abhi coming soon hai.", "share":"📤 Share Bhullarcheats with friends: https://t.me/Bhullarcheat", "tutorial":"🎓 Tutorial abhi update ho raha hai."}[d]
             await edit_or_reply(q, msg, kb([back_row("home")]))
         elif d == "products": await show_products(q)
-        elif d.startswith("prod:"): await show_product(q, int(d.split(":")[1]))
+        elif d.startswith("prod:"): await show_product(q, int(d.split(":")[1]), user)
         elif d == "account": await account(q, user)
         elif d == "orders": await show_orders(q, user)
         elif d == "keys": await show_keys(q, user)
@@ -1292,6 +1369,28 @@ async def text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("Valid amount ₹50–₹10,000 bhejo. Order create nahi hua.")
         return
     msg = (update.message.text or "").strip()
+    if action.startswith("admin_resprice_set:"):
+        if not is_admin(user):
+            context.user_data.pop("action", None)
+            return
+        try:
+            _, rid_text, plan_text = action.split(":", 2)
+            rid, plan_id = int(rid_text), int(plan_text)
+            price = Decimal(msg.replace(",", "").replace("₹", "").strip())
+            if price <= 0 or price > Decimal("1000000"):
+                raise ValueError("Price ₹1 se ₹10,00,000 ke beech honi chahiye")
+            settings = await asyncio.to_thread(load_bot_settings)
+            target = next((r for r in settings.get("resellers", []) if str(r.get("telegram_id")) == str(rid)), None)
+            if not target:
+                raise ValueError("Reseller record nahi mila")
+            target.setdefault("prices", {})[str(plan_id)] = float(price)
+            await asyncio.to_thread(save_bot_settings, settings)
+            await update.message.reply_text(f"✅ Reseller {rid} ki selling price update ho gayi: {money(price)}", reply_markup=kb([back_row(f"admin_resprice_products:{rid}")]))
+        except Exception as exc:
+            await update.message.reply_text(f"❌ Price update nahi hui: {exc}")
+        finally:
+            context.user_data.pop("action", None)
+        return
     if action == "reseller_add":
         if not is_admin(user):
             context.user_data.pop("action", None); return
