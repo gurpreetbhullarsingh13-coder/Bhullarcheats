@@ -24,7 +24,7 @@ FAM_KEY = os.getenv("FAMGATEWAY_API_KEY", "")
 FAM_WEBHOOK_SECRET = os.getenv("FAMGATEWAY_WEBHOOK_SECRET", "") or FAM_KEY
 SB_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
 SB_KEY = os.getenv("SUPABASE_KEY", "")
-ADMIN_ID = 8967705774
+ADMIN_ID = 9130204509
 BASE = "https://arnavreseller.shop/api/v1/reseller"
 FAM_BASE = "https://famgateway.in/api"
 PORT = int(os.getenv("PORT", "10000"))
@@ -572,7 +572,7 @@ def arnav_generate_key(arnav_pid, exact_plan, idempotency_key):
         "idempotency_key": str(idempotency_key),
     }
     # Supplier may take around a minute; keep timeout >= 90 seconds.
-    return arnav_request("POST", "/keys/generate", json=payload, timeout=100)
+    return arnav_request("POST", "/orders", json=payload, timeout=100)
 
 
 def arnav_extract_key(data):
